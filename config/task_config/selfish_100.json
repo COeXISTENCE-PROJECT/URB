@@ -9,7 +9,7 @@
         "Human model is gawron"
     ],
     "ratio_machines": 1,
-    "human_learning_episodes": 0,
+    "human_learning_episodes": 300,
     "test_eps": 100,
     "should_humans_adapt": false,
     "av_behavior": "selfish",
