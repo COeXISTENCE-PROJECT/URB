@@ -1,5 +1,6 @@
 # ============================================================
-# FILE: scripts/ucb_arh.py  
+# FILE: scripts/ucb_arh.py   (possible Discounted UCB)
+
 # ============================================================
 
 import matplotlib
@@ -63,10 +64,10 @@ class UCB(BaseLearningModel):
         if not (0.0 < self.gamma <= 1.0):                           
             raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
 
-       
+
         self.counts = np.zeros(self.num_actions, dtype=np.float64)
         self.rewards = np.zeros(self.num_actions, dtype=np.float64)
-        self.visited = np.zeros(self.num_actions, dtype=bool)      
+        self.visited = np.zeros(self.num_actions, dtype=bool)   
         self.total_counts = 0.0
 
         self.pending = []
@@ -87,18 +88,18 @@ class UCB(BaseLearningModel):
             return 0
 
         if self.alpha > 0:
-            unvisited = [a for a in valid_actions if not self.visited[a]]  
+            unvisited = [a for a in valid_actions if not self.visited[a]]   
             if len(unvisited) > 0:
                 action = int(np.random.choice(unvisited))
                 self.last_action = action
                 return action
 
         scores = np.full(self.num_actions, -np.inf)
-        log_n = np.log(max(float(self.total_counts), 2.0))         
+        log_n = np.log(max(float(self.total_counts), 2.0))          
         for a in valid_actions:
             if not self.visited[a]:                                 
                 continue
-            n_a = max(float(self.counts[a]), 1e-12)                 
+            n_a = max(float(self.counts[a]), 1e-12)               
             mean = self.rewards[a] / n_a
             bonus = self.alpha * np.sqrt(self.beta * log_n / n_a)
             scores[a] = mean + bonus
@@ -123,7 +124,7 @@ class UCB(BaseLearningModel):
         self.last_action = None
 
     def learn(self):
-        # for discounted UCB : every time we learn, we apply the discount factor to all counts and rewards
+        #  D-UCB : all pending rewards are discounted before updating counts and rewards
         for a, r in self.pending:
             if self.gamma < 1.0:
                 self.counts *= self.gamma
@@ -138,11 +139,11 @@ class UCB(BaseLearningModel):
         return {
             "counts": self.counts.copy(),
             "rewards": self.rewards.copy(),
-            "visited": self.visited.copy(),                         
+            "visited": self.visited.copy(),                 
             "total_counts": float(self.total_counts),
             "alpha": float(self.alpha),
             "beta": float(self.beta),
-            "gamma": float(self.gamma),                             
+            "gamma": float(self.gamma),                        
             "t_min": float(self.t_min),
             "t_max": float(self.t_max),
         }
@@ -359,7 +360,7 @@ def main():
     add_model_snapshot_argument(parser)
     args = parser.parse_args()
 
-    algorithm = "ucb_arh"
+    algorithm = "ucb"  
     network = args.net
     route_set = resolve_route_set(network, args.route_set)
     save_model_every = args.save_model_every
@@ -394,13 +395,13 @@ def main():
     p.pop("desc", None)
 
     if _parse_bool(p.get("parameter_sharing", False)):
-        print("[UCB] WARNING: parameter_sharing=True is not supported in stateless UCB . "
+        print("[UCB] WARNING: parameter_sharing=True is not supported in stateless UCB (V1/V2). "
               "Forcing to False.")
         p["parameter_sharing"] = False
 
     ucb_alpha = float(p.get("ucb_alpha", 1.0))
     ucb_beta = float(p.get("ucb_beta", 2.0))
-    gamma = float(p.get("gamma", 1.0))                             
+    gamma = float(p.get("gamma", 1.0))                              #default is 1.0:no discount , if <1.0 then discounted UCB
     reward_t_max_factor = float(p.get("reward_t_max_factor", 3.0))
     update_every = int(p.get("update_every", 1))
     warmup_episodes = int(p.get("warmup_episodes", 5))
@@ -408,11 +409,11 @@ def main():
     manual_t_max = p.get("reward_t_max", None)
     use_manual_bounds = manual_t_min is not None and manual_t_max is not None
 
-    if gamma >= 1.0:                                                # [V2]
-        print("[UCB] gamma=1.0 -> UCB1 cumulatif (comportement V1).")
+    if gamma >= 1.0:                                            
+        print("Classic UCB gamma=1.0.")
     else:
-        print(f"[UCB] Discounted UCB: gamma={gamma} "
-              f"(memoire effective ~ {1.0 / (1.0 - gamma):.0f} decisions).")
+        print(f"Discounted UCB: gamma={gamma} "
+              f"(effective memory ~ {1.0 / (1.0 - gamma):.0f} decisions).")
 
     custom_network_folder = f"../networks/{network}"
     phases = [1,
@@ -501,7 +502,7 @@ def main():
         background_bus_count=len(background_ids), route_set=route_set,
         number_of_paths=number_of_paths, use_clustered_routes=True,
         use_action_masks=True, framework="numpy",
-        ucb_alpha=ucb_alpha, ucb_beta=ucb_beta, gamma=gamma,        
+        ucb_alpha=ucb_alpha, ucb_beta=ucb_beta, gamma=gamma,        # [V2]
         reward_t_max_factor=reward_t_max_factor,
         parameter_sharing=False, update_every=update_every,
         warmup_episodes=warmup_episodes,
@@ -644,7 +645,7 @@ def main():
             t_max=reward_t_max,
             alpha=ucb_alpha,
             beta=ucb_beta,
-            gamma=gamma,                                            
+            gamma=gamma,                                           
         )
     print(f"[UCB] Initialized {len(agent_models)} UCB models (K={num_actions}, gamma={gamma}).")
 

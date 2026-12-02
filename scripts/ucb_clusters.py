@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ============================================================
-# FILE: scripts/ucb_clusters.py   (UCB stateless, discounted, CLUSTERED ROUTES ONLY)
-
+# FILE: scripts/ucb_clusters.py   (UCB stateless, possible discount factor, CLUSTERED ROUTES ONLY)
+#
 # ============================================================
 
 import os
@@ -48,7 +48,7 @@ from clustered_routes import (
 
 
 # ---------------------------------------------------------------------------
-# Stateless (Discounted) UCB
+# Stateless (possibly Discounted) UCB
 # ---------------------------------------------------------------------------
 
 class UCB(BaseLearningModel):
@@ -65,9 +65,10 @@ class UCB(BaseLearningModel):
         if not (0.0 < self.gamma <= 1.0):
             raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
 
+
         self.counts = np.zeros(self.num_actions, dtype=np.float64)
         self.rewards = np.zeros(self.num_actions, dtype=np.float64)
-        self.visited = np.zeros(self.num_actions, dtype=bool)  
+        self.visited = np.zeros(self.num_actions, dtype=bool) 
         self.total_counts = 0.0
 
         self.pending = []
@@ -94,7 +95,7 @@ class UCB(BaseLearningModel):
                 return action
 
         scores = np.full(self.num_actions, -np.inf)
-        log_n = np.log(max(float(self.total_counts), 2.0))     
+        log_n = np.log(max(float(self.total_counts), 2.0))    
         for a in valid_actions:
             if not self.visited[a]:
                 continue
@@ -123,7 +124,7 @@ class UCB(BaseLearningModel):
         self.last_action = None
 
     def learn(self):
-        # D-UCB update: apply discounting to counts and rewards, then update with pending rewards
+        # D-UCB: all arms forget at each observation
         for a, r in self.pending:
             if self.gamma < 1.0:
                 self.counts *= self.gamma
@@ -160,7 +161,7 @@ def split_observation(observation):
 
 
 def warmup_collect_travel_times(env, n_episodes, num_actions, pbar=None):
-    """Plays n_episodes with random actions and returns the observed travel times."""
+    """Play n_episodes with random actions and return the observed travel times."""
     travel_times = []
     for _ in range(n_episodes):
         env.reset()
@@ -197,7 +198,7 @@ def _parse_bool(val):
 
 
 # ---------------------------------------------------------------------------
-# Main script to run the UCB experiment
+# Main script 
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -276,14 +277,14 @@ if __name__ == "__main__":
     params.pop("desc", None)
     del alg_params, env_params, task_params
 
-    # parameter_sharing not supported now (one table per AV)
+    # parameter_sharing is not supported by the stateless UCB (like in ucb_arh.py)
     if _parse_bool(params.get("parameter_sharing", False)):
         print("[UCB] WARNING: parameter_sharing=True is not supported in stateless UCB. "
               "Forcing to False.")
     params["parameter_sharing"] = False
     parameter_sharing = False
 
-    # Clustered routes mandatory for this script (otherwise use ucb_arh.py)
+    # Clustered routes mandatory for this script (ucb_clusters.py)
     if not _parse_bool(params.get("use_clustered_routes", False)):
         raise ValueError(
             "ucb_clusters.py only works with clustered routes: set "
@@ -296,8 +297,7 @@ if __name__ == "__main__":
     for key, value in params.items():
         globals()[key] = value
 
-    # Observation type :  env configs (clusters, clusters_eta...) use the key "observations"
-    # (like ippo_clusters.py) ; "observation_type" still accepted. Default : previous_agents_plus_start_time
+
     observation_type = params.get(
         "observation_type",
         params.get("observations", "previous_agents_plus_start_time"),
@@ -306,7 +306,7 @@ if __name__ == "__main__":
     # UCB hyperparameters
     ucb_alpha = float(params.get("ucb_alpha", 1.0))
     ucb_beta = float(params.get("ucb_beta", 2.0))
-    gamma = float(params.get("gamma", 1.0))              # 1.0 = UCB no discounting, <1.0 = discounted UCB
+    gamma = float(params.get("gamma", 1.0))            
     update_every = int(params.get("update_every", 1))
     warmup_episodes = int(params.get("warmup_episodes", 5))
     manual_t_min = params.get("reward_t_min", None)
@@ -314,7 +314,7 @@ if __name__ == "__main__":
     use_manual_bounds = manual_t_min is not None and manual_t_max is not None
 
     if gamma >= 1.0:
-        print("[UCB] gamma=1.0 no discounting.")
+        print("[UCB] Classic UCB gamma=1.0.")
     else:
         print(f"[UCB] Discounted UCB: gamma={gamma} "
               f"(effective memory ~ {1.0 / (1.0 - gamma):.0f} decisions).")
@@ -339,6 +339,7 @@ if __name__ == "__main__":
     agents_csv_path = os.path.join(custom_network_folder, "agents.csv")
     agents_df = pd.read_csv(agents_csv_path)
     num_agents = len(agents_df)
+    simulation_timesteps = max(180, int(agents_df["start_time"].max()) + 1)
     if os.path.exists(agents_csv_path):
         os.makedirs(records_folder, exist_ok=True)
         new_agents_csv_path = os.path.join(records_folder, "agents.csv")
@@ -355,10 +356,9 @@ if __name__ == "__main__":
     if args.project is not None:
         dump_config["project"] = args.project
 
-    # Clustered routes : masks and paths
+    # Clustered routes : masks + paths
     route_set_dir = os.path.join(custom_network_folder, "clustered_routes", route_set)
-    validate_clustered_route_set(network, route_set_dir)   # error if missing files
-
+    validate_clustered_route_set(network, route_set_dir)   # erreur explicite si absent/incomplet
     clustered_loader = ClusteredRoutesLoader(
         network,
         custom_network_folder,
@@ -372,7 +372,7 @@ if __name__ == "__main__":
     if action_masks is None:
         raise RuntimeError("Clustered route set produced no action masks.")
 
-    #mask check
+
     demand_ods = set(agents_df[["origin", "destination"]].itertuples(index=False, name=None))
     missing_masks = sorted(demand_ods.difference(action_masks))
     empty_masks = sorted(od_ for od_ in demand_ods if od_ in action_masks and not action_masks[od_].any())
@@ -420,7 +420,11 @@ if __name__ == "__main__":
         agent_parameters = {
             "new_machines_after_mutation": num_machines,
             "human_parameters" : {
-                "model" : human_model
+                "model" : human_model,
+                "alpha" : params.get("human_alpha", 0.2),
+                "beta" : params.get("human_beta", 1.5),
+                "beta_randomness" : params.get("human_beta_randomness", 0.1),
+                "deterministic" : params.get("human_deterministic", False),
             },
             "machine_parameters" : {
                 "behavior" : av_behavior,
@@ -433,7 +437,8 @@ if __name__ == "__main__":
         simulator_parameters = {
             "network_name" : network,
             "custom_network_folder" : custom_network_folder,
-            "sumo_type" : "sumo"
+            "sumo_type" : "sumo",
+            "simulation_timesteps" : simulation_timesteps
         },
         plotter_parameters = {
             "phases" : phases,
@@ -469,13 +474,13 @@ if __name__ == "__main__":
     env.mutation(disable_human_learning = not should_humans_adapt, mutation_start_percentile = -1)
     print_agent_counts(env)
 
-    # Wrap env to support clustered routes (toujours)
+    # Wrap env to support clustered routes
     env = AVMaskWrapper(env, action_masks)
 
     machines = list(env.machine_agents)
     num_actions = machines[0].action_space_size
 
-    # ---- Reward bounds (to normalize rewards in [0, 1]) ----
+    # ---- Reward bounds (to normalize the reward in [0, 1]) ----
     if use_manual_bounds:
         reward_t_min = float(manual_t_min)
         reward_t_max = float(manual_t_max)
