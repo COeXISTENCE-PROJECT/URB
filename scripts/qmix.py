@@ -70,7 +70,7 @@ from utils           import should_save_model_snapshot
 
 
 # ===========================================================================
-# QMIX (inchangé)
+# QMIX 
 # ===========================================================================
 
 def _build_mlp(in_dim: int, hidden_sizes: Sequence[int], out_dim: int) -> nn.Sequential:
@@ -505,7 +505,7 @@ class QMIX(BaseLearningModel):
 
 
 # ===========================================================================
-# Runner (pattern ippo.py / reinforce_tabular.py)
+# Episode loop 
 # ===========================================================================
 
 def run_episode(env, model, agent_index, learn):
@@ -613,7 +613,6 @@ if __name__ == "__main__":
     params.update(env_params)
     params.update(task_params)
     del params["desc"], env_params, task_params
-
     for key, value in params.items():
         globals()[key] = value
 
@@ -716,30 +715,46 @@ if __name__ == "__main__":
     agent_index = {str(a.id): i for i, a in enumerate(machines)}
     n_machines = len(machines)
 
+    
+    # Fallbacks so qmix_arh-format configs can run without KeyError.
+    temp_init  = params.get("temp_init",  params.get("eps_init",  1.0))
+    temp_decay = params.get("temp_decay", params.get("eps_decay", 0.999))
+    temp_min   = params.get("temp_min",   params.get("eps_min",   0.05))
+
+    num_hidden          = params.get("num_hidden", 2)
+    widths              = tuple(params.get("widths", [128, 128, 128]))
+    rnn_hidden_dim      = params.get("rnn_hidden_dim", 64)
+    gamma               = params.get("gamma", 0.99)
+    target_update_every = params.get("target_update_every", 200)
+    double_q            = params.get("double_q", True)
+    tau                 = params.get("tau", 1.0)
+    share_parameters    = params.get("share_parameters", True)
+    
+    
     model = QMIX(
         state_size=obs_size,
         action_space_size=machines[0].action_space_size,
         num_agents=n_machines,
         global_state_size=n_machines * obs_size,   # concat
         device=str(device),
-        temp_init=params["temp_init"],
-        temp_decay=params["temp_decay"],
-        temp_min=params["temp_min"],
+        temp_init=temp_init,
+        temp_decay=temp_decay,
+        temp_min=temp_min,
         buffer_size=params["buffer_size"],
         batch_size=params["batch_size"],
         lr=params["lr"],
         num_epochs=params["num_epochs"],
-        num_hidden=params["num_hidden"],
-        widths=tuple(params["widths"]),
-        rnn_hidden_dim=params["rnn_hidden_dim"],
+        num_hidden=num_hidden,
+        widths=widths,
+        rnn_hidden_dim=rnn_hidden_dim,
         mixing_embed_dim=params["mixing_embed_dim"],
         hypernet_embed=params["hypernet_embed"],
         max_grad_norm=params["max_grad_norm"],
-        gamma=params["gamma"],
-        target_update_every=params["target_update_every"],
-        double_q=params["double_q"],
-        tau=params["tau"],
-        share_parameters=params["share_parameters"],
+        gamma=gamma,
+        target_update_every=target_update_every,
+        double_q=double_q,
+        tau=tau,
+        share_parameters=share_parameters,
         mixing_weight_clip=params.get("mixing_weight_clip"),
         q_tot_clip=params.get("q_tot_clip"),
         use_huber_loss=params["use_huber_loss"],

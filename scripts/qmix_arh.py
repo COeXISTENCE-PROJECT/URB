@@ -1,24 +1,14 @@
 """
-l
-QMIX for auto-routed humans (ARH) .
+QMIX with auto-routed humans (torch).
 
-Design:
-  - Agent network: shared MLP. Input identity is either:
-      * one-hot agent ID (use_agent_id=True),
-      * learned embedding from static per-agent features (use_agent_embedding=True),
-      * nothing (both False → agents with identical observations act identically).
-  - The learned embedding combines:
-      * an OD embedding: nn.Embedding(num_od_pairs, od_embed_dim), i.e. each
-        (origin, destination) pair has its own dense vector, learned end-to-end;
-      * continuous features (start_time, free_flow_time), z-scored;
-      * both are concatenated and passed through a 2-layer MLP to produce
-        the final k-dimensional embedding.
-  - Mixer: 4 two-layer hypernetworks conditioned on concat(obs_1..obs_N).
-  - Monotonicity: guaranteed because w1 and w2 are |.| of hypernet outputs
-    and the ELU inside the mixer has strictly positive derivative everywhere.
-  - CTDE: decentralized argmax at execution time, centralized training.
-  - No bootstrap / target network: valid because each AV takes exactly one
-    decision per episode.
+Feed-forward per-agent Q network and monotonic mixer with nonnegative
+hypernetwork-generated weights. Epsilon-greedy exploration. Optional per-agent
+observation normalization.
+
+Each episode is a single-step routing decision, so training uses one-step
+regression against team rewards without a target network or TD bootstrap.
+The mixer still enforces monotonicity via nonnegative hypernetwork weights,
+preserving per-agent action preferences.
 """
 
 import xml.etree.ElementTree as ET
@@ -30,12 +20,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------------------
-# Building blocks
-# ---------------------------------------------------------------------------
-
 class RunningNorm:
-    """Per-feature running z-score. Kept in NumPy (small overhead, no need for torch)."""
+    """Online mean/std normalizer with clipping to [-10, 10]."""
     def __init__(self, dim):
         self.n = 0
         self.mean = np.zeros(dim)
@@ -64,7 +50,6 @@ class RunningNorm:
 
 
 def _xavier_zero_bias_(module):
-    """Xavier uniform + zero bias. Matches the NumPy reference (which worked)."""
     for m in module.modules():
         if isinstance(m, nn.Linear):
             nn.init.xavier_uniform_(m.weight)
@@ -72,17 +57,7 @@ def _xavier_zero_bias_(module):
 
 
 class AgentEmbedding(nn.Module):
-    """Per-agent identity embedding.
-
-    Concatenates:
-      - od_embedding(od_id) ∈ R^{od_embed_dim}    (learned lookup table)
-      - cont_feats ∈ R^{cont_feat_dim}            (start_time, free_flow_time)
-    then projects through a 2-layer MLP to produce a k-dim vector.
-
-    Each OD gets its own dense vector; two agents with the same OD share the
-    same OD embedding, but can still be differentiated by start_time and
-    free_flow_time (and their own observation).
-    """
+    """Learned per-agent embedding from OD pair + continuous features."""
     def __init__(self, num_od_pairs, od_embed_dim, cont_feat_dim, hidden, out_dim):
         super().__init__()
         self.od_embedding = nn.Embedding(num_od_pairs, od_embed_dim)
@@ -92,22 +67,21 @@ class AgentEmbedding(nn.Module):
 
         _xavier_zero_bias_(self.w1)
         _xavier_zero_bias_(self.w2)
-        # Xavier init for the embedding table too.
         nn.init.xavier_uniform_(self.od_embedding.weight)
 
     def forward(self, od_ids, cont_feats):
-        # od_ids: (N,) int64, cont_feats: (N, cont_feat_dim) float32
-        e_od = self.od_embedding(od_ids)                       # (N, od_embed_dim)
+        e_od = self.od_embedding(od_ids)
         if cont_feats is not None and cont_feats.shape[1] > 0:
-            x = torch.cat([e_od, cont_feats], dim=-1)          # (N, od_embed_dim + cont_feat_dim)
+            x = torch.cat([e_od, cont_feats], dim=-1)
         else:
             x = e_od
-        return self.w2(F.relu(self.w1(x)))                     # (N, out_dim)
+        return self.w2(F.relu(self.w1(x)))
 
 
 class AgentNet(nn.Module):
-    """Shared MLP: agent input → Q-values over actions."""
-    def __init__(self, input_dim, hidden_sizes, n_actions):
+    """Per-agent Q network. `hidden_sizes` = list of hidden layer widths
+    (does not include input or output)."""
+    def __init__(self, input_dim, hidden_sizes, action_space_size):
         super().__init__()
         layers = []
         prev = input_dim
@@ -115,7 +89,7 @@ class AgentNet(nn.Module):
             layers.append(nn.Linear(prev, h))
             layers.append(nn.ReLU())
             prev = h
-        layers.append(nn.Linear(prev, n_actions))
+        layers.append(nn.Linear(prev, action_space_size))
         self.net = nn.Sequential(*layers)
         _xavier_zero_bias_(self)
 
@@ -124,80 +98,114 @@ class AgentNet(nn.Module):
 
 
 class MixerNet(nn.Module):
-    """4 two-layer hypernetworks producing monotone mixing weights."""
-    def __init__(self, state_dim, n_agents, embed, hyper_hidden=64, scale_by_n=True):
-        super().__init__()
-        self.state_dim = state_dim
-        self.n_agents = n_agents
-        self.embed = embed
+    """QMIX mixer with nonnegative hypernetwork-generated weights.
 
-        self.h_w1a = nn.Linear(state_dim, hyper_hidden)
-        self.h_w1b = nn.Linear(hyper_hidden, n_agents * embed)
-        self.h_b1a = nn.Linear(state_dim, hyper_hidden)
-        self.h_b1b = nn.Linear(hyper_hidden, embed)
-        self.h_w2a = nn.Linear(state_dim, hyper_hidden)
-        self.h_w2b = nn.Linear(hyper_hidden, embed)
-        self.h_b2a = nn.Linear(state_dim, hyper_hidden)
-        self.h_b2b = nn.Linear(hyper_hidden, 1)
+    pre_h_norm scales the agent sum: "sqrt_n", "n" or "none".
+    activation is "leaky_relu" or "elu"; both keep monotonicity.
+    """
+    def __init__(self, state_dim, num_agents, mixing_embed_dim, hypernet_embed=64,
+                 scale_by_n=True, pre_h_norm="sqrt_n",
+                 activation="leaky_relu", leaky_slope=0.01):
+        super().__init__()
+        if pre_h_norm not in ("sqrt_n", "n", "none"):
+            raise ValueError("pre_h_norm must be 'sqrt_n', 'n', or 'none'")
+        if activation not in ("leaky_relu", "elu"):
+            raise ValueError("activation must be 'leaky_relu' or 'elu'")
+        if not (0.0 < leaky_slope <= 1.0):
+            raise ValueError("leaky_slope must be in (0, 1]")
+        self.state_dim = state_dim
+        self.num_agents = num_agents
+        self.mixing_embed_dim = mixing_embed_dim
+        self.pre_h_norm = pre_h_norm
+        self.activation = activation
+        self.leaky_slope = float(leaky_slope)
+        self.pre_h_scale = (float(np.sqrt(num_agents)) if pre_h_norm == "sqrt_n"
+                            else float(num_agents) if pre_h_norm == "n" else 1.0)
+
+        self.h_w1a = nn.Linear(state_dim, hypernet_embed)
+        self.h_w1b = nn.Linear(hypernet_embed, num_agents * mixing_embed_dim)
+        self.h_b1a = nn.Linear(state_dim, hypernet_embed)
+        self.h_b1b = nn.Linear(hypernet_embed, mixing_embed_dim)
+        self.h_w2a = nn.Linear(state_dim, hypernet_embed)
+        self.h_w2b = nn.Linear(hypernet_embed, mixing_embed_dim)
+        self.h_b2a = nn.Linear(state_dim, hypernet_embed)
+        self.h_b2b = nn.Linear(hypernet_embed, 1)
 
         _xavier_zero_bias_(self)
-        # Non-zero init on the weight hypernets' second-layer biases.
-        # |.| has zero gradient at 0 → zero biases would kill the mixer.
         bound = 1.0 / np.sqrt(state_dim)
         nn.init.uniform_(self.h_w1b.bias, -bound, bound)
         nn.init.uniform_(self.h_w2b.bias, -bound, bound)
 
-        # Optionally rescale weight hypernets so Q_tot starts near 0.
         if scale_by_n:
+            scale = float(np.sqrt(num_agents))
             with torch.no_grad():
                 for lin in (self.h_w1b, self.h_w2b):
-                    lin.weight.div_(n_agents)
-                    lin.bias.div_(n_agents)
+                    lin.weight.div_(scale)
+                    lin.bias.div_(scale)
+
+        # Detached snapshots kept for optional external inspection.
+        self._last_w1 = None
+        self._last_w2 = None
+        self._last_pre_h = None
 
     def forward(self, q, s):
         B = q.shape[0]
-        w1 = torch.abs(self.h_w1b(F.relu(self.h_w1a(s)))).view(B, self.n_agents, self.embed)
-        b1 = self.h_b1b(F.relu(self.h_b1a(s))).view(B, 1, self.embed)
-        pre_h = q.unsqueeze(1) @ w1 + b1
-        h = F.elu(pre_h)
-        w2 = torch.abs(self.h_w2b(F.relu(self.h_w2a(s)))).view(B, self.embed, 1)
+        w1 = torch.abs(self.h_w1b(F.relu(self.h_w1a(s)))).view(
+            B, self.num_agents, self.mixing_embed_dim)
+        b1 = self.h_b1b(F.relu(self.h_b1a(s))).view(B, 1, self.mixing_embed_dim)
+
+        # Runtime normalisation is needed since hypernet weights keep evolving.
+        agent_contribution = (q.unsqueeze(1) @ w1) / self.pre_h_scale
+        pre_h = agent_contribution + b1
+        if self.activation == "leaky_relu":
+            h = F.leaky_relu(pre_h, negative_slope=self.leaky_slope)
+        else:
+            h = F.elu(pre_h)
+
+        w2 = torch.abs(self.h_w2b(F.relu(self.h_w2a(s)))).view(
+            B, self.mixing_embed_dim, 1)
         b2 = self.h_b2b(F.relu(self.h_b2a(s))).view(B, 1, 1)
         q_tot = h @ w2 + b2
+
+        self._last_w1 = w1.detach()
+        self._last_w2 = w2.detach()
+        self._last_pre_h = pre_h.detach()
         return q_tot.view(B)
 
 
-# ---------------------------------------------------------------------------
-# QMIX model
-# ---------------------------------------------------------------------------
-
 class QMIX:
-    def __init__(self, obs_dim, n_actions, n_agents, hidden=(64, 64), embed=32,
-                 state_mode="concat", team_reward="mean", loss="huber",
+    def __init__(self, state_size, action_space_size, num_agents,
+                 hidden=(64, 64), mixing_embed_dim=32, hypernet_embed=64,
+                 state_mode="concat", team_reward="mean",
+                 use_huber_loss=True,
                  use_agent_id=True, use_agent_embedding=False,
                  num_od_pairs=0, od_ids=None, cont_feats=None,
                  od_embed_dim=8, agent_embed_dim=8, agent_embed_hidden=32,
                  mixer_init_scale_by_n=True,
                  normalize_obs=True, lr=3e-4, batch_size=32,
-                 buffer_size=2048, max_grad_norm=10.0, eps_init=1.0,
-                 eps_decay=0.995, eps_min=0.05, updates_per_episode=1,
-                 hyper_hidden=64, seed=0, device="cpu"):
+                 buffer_size=2048, max_grad_norm=10.0,
+                 eps_init=1.0, eps_decay=0.995, eps_min=0.05,
+                 num_epochs=1,
+                 seed=0, device="cpu",
+                 mixer_pre_h_norm="sqrt_n",
+                 mixer_activation="leaky_relu", mixer_leaky_slope=0.01):
         if state_mode not in ("concat", "mean"):
             raise ValueError("state_mode must be 'concat' or 'mean'")
         if team_reward not in ("mean", "sum"):
             raise ValueError("team_reward must be 'mean' or 'sum'")
-        if loss not in ("huber", "mse"):
-            raise ValueError("loss must be 'huber' or 'mse'")
         if use_agent_id and use_agent_embedding:
             raise ValueError("use_agent_id and use_agent_embedding are mutually exclusive")
 
         self.device = torch.device(device)
-        self.obs_dim, self.n_actions, self.n_agents = obs_dim, n_actions, n_agents
+        self.state_size = state_size
+        self.action_space_size = action_space_size
+        self.num_agents = num_agents
         self.hidden = tuple(hidden)
-        self.embed = embed
-        self.hyper_hidden = hyper_hidden
+        self.mixing_embed_dim = mixing_embed_dim
+        self.hypernet_embed = hypernet_embed
         self.state_mode = state_mode
         self.team_reward = team_reward
-        self.huber = loss == "huber"
+        self.use_huber_loss = bool(use_huber_loss)
         self.use_agent_id = bool(use_agent_id)
         self.use_agent_embedding = bool(use_agent_embedding)
         self.agent_embed_dim = int(agent_embed_dim)
@@ -208,32 +216,21 @@ class QMIX:
         self.batch_size = batch_size
         self.buffer_size = buffer_size
         self.max_grad_norm = max_grad_norm
-        self.updates_per_episode = updates_per_episode
+        self.num_epochs = num_epochs
         self.eps = eps_init
         self.eps_decay = eps_decay
         self.eps_min = eps_min
 
-        # Seed at construction time, regardless of caller.
         self.rng = np.random.default_rng(seed)
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+        # Network init uses torch's global RNG; seed it from the caller.
 
-        # ---- Agent identity features -----------------------------------------
         if self.use_agent_embedding:
             if od_ids is None:
                 raise ValueError("od_ids required when use_agent_embedding=True")
             if cont_feats is None:
-                cont_feats = np.zeros((n_agents, 0), dtype=np.float32)
+                cont_feats = np.zeros((num_agents, 0), dtype=np.float32)
             od_ids = np.asarray(od_ids, dtype=np.int64)
             cont_feats = np.asarray(cont_feats, dtype=np.float32)
-            if od_ids.shape[0] != n_agents:
-                raise ValueError(f"od_ids must be ({n_agents},), got {od_ids.shape}")
-            if cont_feats.shape[0] != n_agents:
-                raise ValueError(f"cont_feats must be ({n_agents}, D), got {cont_feats.shape}")
-            if num_od_pairs <= 0:
-                raise ValueError("num_od_pairs must be > 0 when use_agent_embedding=True")
-
             self.od_ids = torch.from_numpy(od_ids).long().to(self.device)
             self.cont_feats = torch.from_numpy(cont_feats).float().to(self.device)
             self.cont_feat_dim = cont_feats.shape[1]
@@ -242,22 +239,23 @@ class QMIX:
             self.cont_feats = None
             self.cont_feat_dim = 0
 
-        self.state_dim = n_agents * obs_dim if state_mode == "concat" else obs_dim
+        self.global_state_size = (num_agents * state_size if state_mode == "concat"
+                                  else state_size)
 
         if self.use_agent_embedding:
-            agent_in = obs_dim + self.agent_embed_dim
+            agent_in = state_size + self.agent_embed_dim
         elif self.use_agent_id:
-            agent_in = obs_dim + n_agents
+            agent_in = state_size + num_agents
         else:
-            agent_in = obs_dim
+            agent_in = state_size
 
-        # ---- Modules ---------------------------------------------------------
-        self.agent_net = AgentNet(agent_in, hidden, n_actions).to(self.device)
-        
-        # Pass the scaling flag here
+        self.agent_net = AgentNet(agent_in, hidden, action_space_size).to(self.device)
         self.mixer_net = MixerNet(
-            self.state_dim, n_agents, embed, hyper_hidden, 
-            scale_by_n=mixer_init_scale_by_n
+            self.global_state_size, num_agents, mixing_embed_dim, hypernet_embed,
+            scale_by_n=mixer_init_scale_by_n,
+            pre_h_norm=mixer_pre_h_norm,
+            activation=mixer_activation,
+            leaky_slope=mixer_leaky_slope,
         ).to(self.device)
 
         if self.use_agent_embedding:
@@ -272,7 +270,7 @@ class QMIX:
             self.agent_embedding = None
 
         self.optimizer = torch.optim.Adam(self._parameters(), lr=lr)
-        self.norm = RunningNorm(obs_dim) if normalize_obs else None
+        self.norm = RunningNorm(state_size) if normalize_obs else None
 
         if self.use_agent_embedding:
             with torch.no_grad():
@@ -280,15 +278,8 @@ class QMIX:
         else:
             self._cached_embeddings = None
 
-        n_params = sum(p.numel() for p in self._parameters())
-        if n_params > 5_000_000:
-            print(f"[QMIX-torch] {n_params:,} parameters. If this is too slow, "
-                  f"consider state_mode='mean' or smaller embed.")
-
         self.buf_obs, self.buf_act, self.buf_rew = [], [], []
         self.loss = []
-
-    # ─── helpers ───
 
     def _parameters(self):
         params = list(self.agent_net.parameters()) + list(self.mixer_net.parameters())
@@ -305,16 +296,14 @@ class QMIX:
         return obs.mean(dim=1)
 
     def _agent_q_all(self, obs):
-        # obs: (B, N, d) -> (B, N, A)
-        B, N, d = obs.shape
+        B, N, _ = obs.shape
         x = obs
         if self.use_agent_embedding:
-            E = self.agent_embedding(self.od_ids, self.cont_feats)     # (N, k)
-            E_batch = E.unsqueeze(0).expand(B, -1, -1)                # (B, N, k)
-            x = torch.cat([x, E_batch], dim=-1)                       # (B, N, d+k)
+            E = self.agent_embedding(self.od_ids, self.cont_feats)
+            x = torch.cat([x, E.unsqueeze(0).expand(B, -1, -1)], dim=-1)
         elif self.use_agent_id:
             oh = torch.eye(N, device=obs.device).unsqueeze(0).expand(B, -1, -1)
-            x = torch.cat([x, oh], dim=-1)                            # (B, N, d+N)
+            x = torch.cat([x, oh], dim=-1)
         return self.agent_net(x.reshape(B * N, -1)).reshape(B, N, -1)
 
     def _refresh_cache(self):
@@ -322,32 +311,32 @@ class QMIX:
             with torch.no_grad():
                 self._cached_embeddings = self.agent_embedding(self.od_ids, self.cont_feats)
 
-    # ─── public API ───
-
-    def act(self, obs, agent_idx, mask=None, greedy=False):
+    def act(self, obs, action_mask=None, agent_index=None, greedy=False):
+        if agent_index is None:
+            agent_index = 0
         o = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
         o = self._normalize(o)
         if self.use_agent_embedding:
-            e = self._cached_embeddings[agent_idx:agent_idx + 1]
+            e = self._cached_embeddings[agent_index:agent_index + 1]
             o = torch.cat([o, e], dim=1)
         elif self.use_agent_id:
-            oh = torch.zeros(1, self.n_agents, device=self.device)
-            oh[0, agent_idx] = 1.0
+            oh = torch.zeros(1, self.num_agents, device=self.device)
+            oh[0, agent_index] = 1.0
             o = torch.cat([o, oh], dim=1)
 
         with torch.no_grad():
             q = self.agent_net(o)[0]
 
-        valid = (np.arange(self.n_actions) if mask is None
-                 else np.flatnonzero(np.asarray(mask, dtype=bool)))
+        valid = (np.arange(self.action_space_size) if action_mask is None
+                 else np.flatnonzero(np.asarray(action_mask, dtype=bool)))
         if valid.size == 0:
             raise ValueError("empty action mask")
         if not greedy and self.rng.random() < self.eps:
             return int(self.rng.choice(valid))
         return int(valid[q[valid].argmax().item()])
 
-    def store_episode(self, obs, actions, rewards):
-        obs = np.asarray(obs, dtype=np.float32)
+    def store_episode(self, observations, actions, rewards):
+        obs = np.asarray(observations, dtype=np.float32)
         rewards = np.asarray(rewards, dtype=np.float32)
         self.buf_obs.append(obs)
         self.buf_act.append(np.asarray(actions, dtype=np.int64))
@@ -368,7 +357,7 @@ class QMIX:
             self.agent_embedding.train()
 
         last = None
-        for _ in range(self.updates_per_episode):
+        for _ in range(self.num_epochs):
             idx = self.rng.integers(0, n, size=min(self.batch_size, n))
             O = torch.tensor(np.stack([self.buf_obs[i] for i in idx]),
                              dtype=torch.float32, device=self.device)
@@ -379,12 +368,11 @@ class QMIX:
 
             O_norm = self._normalize(O)
             state = self._state(O_norm)
-
             q_all = self._agent_q_all(O_norm)
             q_chosen = q_all.gather(2, A.unsqueeze(-1)).squeeze(-1)
             q_tot = self.mixer_net(q_chosen, state)
 
-            if self.huber:
+            if self.use_huber_loss:
                 loss = F.smooth_l1_loss(q_tot, y)
             else:
                 loss = F.mse_loss(q_tot, y)
@@ -421,11 +409,9 @@ class QMIX:
             }
         return out
 
-
-# ---------------------------------------------------------------------------
+# ------------------------------------------
 # Episode loop
-# ---------------------------------------------------------------------------
-
+#-------------------------------------------
 def split_observation(observation):
     if isinstance(observation, dict):
         return (np.asarray(observation["observation"], dtype=np.float64),
@@ -435,7 +421,7 @@ def split_observation(observation):
 
 def run_episode(env, model, agent_index, learn):
     n = len(agent_index)
-    obs = np.zeros((n, model.obs_dim))
+    obs = np.zeros((n, model.state_size))
     actions = np.zeros(n, dtype=np.int64)
     rewards = np.zeros(n)
     acted = np.zeros(n, dtype=bool)
@@ -454,7 +440,7 @@ def run_episode(env, model, agent_index, learn):
             if acted[i]:
                 raise RuntimeError(f"agent {agent_id} acted more than once in an episode")
             o, mask = split_observation(observation)
-            actions[i] = model.act(o, i, mask, greedy=not learn)
+            actions[i] = model.act(o, action_mask=mask, agent_index=i, greedy=not learn)
             obs[i] = o
             acted[i] = True
             env.step(int(actions[i]))
@@ -470,17 +456,8 @@ def run_episode(env, model, agent_index, learn):
     return rewards
 
 
-# ---------------------------------------------------------------------------
-# Static per-agent features
-# ---------------------------------------------------------------------------
-
 def build_agent_features(machines, agents_df, catalogs, features,
                          num_od_pairs, n_destinations, normalize=True):
-    """Returns (od_ids: (N,) int64, cont_feats: (N, D_cont) float32, D_cont).
-
-    - "od" → od_ids (index in [0, num_od_pairs))
-    - "start_time", "free_flow_time" → cont_feats (z-scored if normalize)
-    """
     N = len(machines)
     agents_lookup = agents_df.set_index("id")[["origin", "destination", "start_time"]]
 
@@ -490,8 +467,7 @@ def build_agent_features(machines, agents_df, catalogs, features,
     if "od" in features:
         for i, machine in enumerate(machines):
             row = agents_lookup.loc[int(machine.id)]
-            o, d = int(row["origin"]), int(row["destination"])
-            od_ids[i] = o * n_destinations + d
+            od_ids[i] = int(row["origin"]) * n_destinations + int(row["destination"])
 
     if "start_time" in features:
         st = np.zeros((N, 1), dtype=np.float32)
@@ -520,18 +496,14 @@ def build_agent_features(machines, agents_df, catalogs, features,
     return od_ids, cont_feats, cont_feats.shape[1]
 
 
-# ---------------------------------------------------------------------------
-# Auto-routed humans
-# ---------------------------------------------------------------------------
-
 def load_human_route_catalogs(path, agent_ids):
     import pandas as pd
 
     routes_df = pd.read_csv(path)
     required = {"agent_id", "route_id", "probability", "edges"}
-    missing_columns = required.difference(routes_df.columns)
-    if missing_columns:
-        raise ValueError(f"{path} is missing columns: {', '.join(sorted(missing_columns))}")
+    missing = required.difference(routes_df.columns)
+    if missing:
+        raise ValueError(f"{path} missing columns: {', '.join(sorted(missing))}")
 
     has_fft = "free_flow_time" in routes_df.columns
 
@@ -541,33 +513,29 @@ def load_human_route_catalogs(path, agent_ids):
         rows = rows.sort_values("route_id").reset_index(drop=True)
         route_ids = [int(r) for r in rows["route_id"]]
         if route_ids != list(range(len(route_ids))):
-            raise ValueError(f"Route IDs are not contiguous for agent {agent_id}")
+            raise ValueError(f"route ids not contiguous for agent {agent_id}")
 
         probabilities = rows["probability"].to_numpy(dtype=float, copy=True)
         if not np.isfinite(probabilities).all() or (probabilities <= 0).any():
-            raise ValueError(f"Invalid route probabilities for agent {agent_id}")
+            raise ValueError(f"invalid route probabilities for agent {agent_id}")
         probabilities /= probabilities.sum()
 
         ffts = rows["free_flow_time"].to_numpy(dtype=float) if has_fft else np.zeros(len(rows))
 
         catalogs[agent_id] = []
-        for route_id, probability, edges, fft in zip(route_ids, probabilities, rows["edges"], ffts):
+        for route_id, probability, edges, fft in zip(route_ids, probabilities,
+                                                     rows["edges"], ffts):
             edge_list = tuple(str(edges).split())
             if not edge_list:
-                raise ValueError(f"Empty route for agent {agent_id}")
+                raise ValueError(f"empty route for agent {agent_id}")
             catalogs[agent_id].append(
                 {"route_id": route_id, "probability": probability,
                  "edges": edge_list, "free_flow_time": float(fft)}
             )
 
-    expected_ids = {int(a) for a in agent_ids}
-    actual_ids = set(catalogs)
-    if expected_ids != actual_ids:
-        missing = sorted(expected_ids - actual_ids)
-        extra = sorted(actual_ids - expected_ids)
-        raise ValueError(
-            "demand_routes.csv does not match agents.csv "
-            f"(missing IDs: {missing[:10]}, extra IDs: {extra[:10]})")
+    expected = {int(a) for a in agent_ids}
+    if expected != set(catalogs):
+        raise ValueError("demand_routes.csv does not match agents.csv")
     return catalogs
 
 
@@ -586,12 +554,10 @@ def install_auto_routed_humans(env, catalogs, background_ids):
     def add_vehicle(simulator, action):
         if action[kc.AGENT_KIND] != kc.TYPE_HUMAN:
             return regular_add_vehicle(action)
-
         agent_id = int(action[kc.AGENT_ID])
         selected = simulator.auto_routed_human_routes.get(agent_id)
         if selected is None:
-            raise RuntimeError(f"No imported route was selected for human {agent_id}")
-
+            raise RuntimeError(f"no imported route selected for human {agent_id}")
         sumo_route_id = f"arh_{agent_id}_{selected['route_id']}"
         simulator.sumo_connection.route.add(sumo_route_id, list(selected["edges"]))
         simulator.sumo_connection.vehicle.add(
@@ -634,16 +600,10 @@ def sample_human_routes(env, catalogs, action_masks, env_seed, episode):
             int(rng.choice(len(options), p=probabilities))]
         mask = action_masks[(int(human.origin), int(human.destination))]
         human.default_action = int(np.flatnonzero(mask)[0])
-
     env.simulator.auto_routed_human_routes = selected_routes
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
 def _parse_bool(val):
-    """Robustly parse booleans that might come from JSON as strings."""
     if isinstance(val, bool):
         return val
     if isinstance(val, str):
@@ -682,29 +642,34 @@ def main():
     parser.add_argument("--alg-conf", type=str, required=True)
     parser.add_argument("--net", type=str, required=True)
     parser.add_argument("--env-seed", type=int, default=42)
-    parser.add_argument("--torch-seed", type=int, default=42,
-                        help="Algorithm seed (legacy name; seeds np.random and torch).")
+    parser.add_argument("--torch-seed", type=int, default=42)
     parser.add_argument("--route-set", type=str, default=None)
     parser.add_argument("--skip-metrics", action="store_true", default=False)
     add_model_snapshot_argument(parser)
     args = parser.parse_args()
 
-    algorithm = "qmix_arh"
+    ALGORITHM = "qmix"
+    exp_id = args.id
+    alg_config = args.alg_conf
+    env_config = args.env_conf
+    task_config = args.task_conf
     network = args.net
+    env_seed = args.env_seed
+    torch_seed = args.torch_seed
     route_set = resolve_route_set(network, args.route_set)
     save_model_every = args.save_model_every
 
-    print("### STARTING EXPERIMENT ###")
-    print(f"Algorithm: {algorithm.upper()} (auto-routed humans, torch)")
-    print(f"Experiment ID: {args.id}")
-    print(f"Network: {network}")
-    print(f"Environment seed: {args.env_seed}")
-    print(f"Algorithm seed: {args.torch_seed}")
-    print(f"Algorithm config: {args.alg_conf}")
-    print(f"Environment config: {args.env_conf}")
-    print(f"Task config: {args.task_conf}")
-    print(f"Route set: {route_set}")
-    print(f"Metrics will {'NOT ' if args.skip_metrics else ''}be computed after the experiment.\n")
+    print("### starting experiment ###")
+    print(f"algorithm: {ALGORITHM.upper()} (auto-routed humans, torch)")
+    print(f"exp id: {args.id}")
+    print(f"network: {network}")
+    print(f"env seed: {args.env_seed}")
+    print(f"alg seed: {args.torch_seed}")
+    print(f"alg config: {args.alg_conf}")
+    print(f"env config: {args.env_conf}")
+    print(f"task config: {args.task_conf}")
+    print(f"route set: {route_set}")
+    print(f"metrics will {'NOT ' if args.skip_metrics else ''}be computed after the experiment\n")
 
     logging.getLogger("matplotlib").setLevel(logging.ERROR)
     random.seed(args.env_seed)
@@ -715,27 +680,40 @@ def main():
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    print(f"Device: {device}")
+    device = (
+        torch.device(0)
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    print("Device is: ", device)
+        
+    # Parameter setting
+    params = dict()
+    alg_params = json.load(open(f"../config/algo_config/{ALGORITHM}/{alg_config}.json"))
+    env_params = json.load(open(f"../config/env_config/{env_config}.json"))
+    task_params = json.load(open(f"../config/task_config/{task_config}.json"))
+    params.update(alg_params)
+    params.update(env_params)
+    params.update(task_params)
+    del params["desc"], env_params, task_params
 
-    p = {}
-    for path in (f"../config/algo_config/{algorithm}/{args.alg_conf}.json",
-                 f"../config/env_config/{args.env_conf}.json",
-                 f"../config/task_config/{args.task_conf}.json"):
-        with open(path) as f:
-            p.update(json.load(f))
-    p.pop("desc", None)
+    # set params as variables in this script
+    for key, value in params.items():
+        globals()[key] = value
+    p = params  
 
+        
     custom_network_folder = f"../networks/{network}"
     phases = [1,
               p["human_learning_episodes"] + 1,
               p["human_learning_episodes"] + int(p["training_eps"]) + 1]
-    phase_names = ["Auto-routed human baseline", "Mutation and AV learning", "Testing phase"]
+    phase_names = ["auto-routed human baseline", "mutation and AV learning", "testing phase"]
     base_results_dir = os.environ.get("RESULTS_BASE_DIR", "../results")
     records_folder = os.path.join(base_results_dir, args.id)
     plots_folder = os.path.join(records_folder, "plots")
 
-    with open(os.path.join(custom_network_folder, f"od_{network}.txt"), "r", encoding="utf-8") as f:
+    with open(os.path.join(custom_network_folder, f"od_{network}.txt"),
+              "r", encoding="utf-8") as f:
         od = ast.literal_eval(f.read())
     origins, destinations = od["origins"], od["destinations"]
 
@@ -759,7 +737,7 @@ def main():
     route_set_dir = os.path.join(custom_network_folder, "clustered_routes", route_set)
     validate_clustered_route_set(network, route_set_dir)
     clustered_loader = ClusteredRoutesLoader(network, custom_network_folder,
-                                              route_set_dir=route_set_dir)
+                                             route_set_dir=route_set_dir)
     number_of_paths = clustered_loader.get_number_of_paths()
     clustered_loader.export_to_paths_csv(
         os.path.join(records_folder, "routes.csv"), origins, destinations)
@@ -773,9 +751,9 @@ def main():
     background_vehicles = background_root.findall("vehicle")
     background_ids = {v.get("id") for v in background_vehicles}
     if len(background_ids) != len(background_vehicles) or None in background_ids:
-        raise ValueError("Background bus IDs are missing or duplicated")
+        raise ValueError("background bus ids missing or duplicated")
     if background_ids.intersection(str(a) for a in agents_df["id"]):
-        raise ValueError("Background bus IDs overlap with RouteRL agent IDs")
+        raise ValueError("background bus ids overlap with RouteRL agent ids")
     route_path = os.path.join(records_folder, "route.rou.xml")
     route_tree = ET.parse(route_path)
     route_tree.getroot().extend(list(background_root))
@@ -791,9 +769,7 @@ def main():
     missing_masks = sorted(demand_ods.difference(action_masks))
     empty_masks = sorted(od_ for od_ in demand_ods if not action_masks[od_].any())
     if missing_masks or empty_masks:
-        raise ValueError(
-            "Clustered route set does not cover the demand "
-            f"(missing ODs: {missing_masks[:10]}, empty masks: {empty_masks[:10]})")
+        raise ValueError("clustered route set does not cover the demand")
 
     num_machines = int(num_agents * p["ratio_machines"])
     total_episodes = p["human_learning_episodes"] + p["training_eps"] + p["test_eps"]
@@ -805,7 +781,7 @@ def main():
     dump_config.update(
         network=network, env_seed=args.env_seed, torch_seed=args.torch_seed,
         env_config=args.env_conf, task_config=args.task_conf, alg_config=args.alg_conf,
-        script=script_path_for_config(__file__), algorithm=algorithm,
+        script=script_path_for_config(__file__), algorithm=ALGORITHM,
         num_agents=num_agents, num_machines=num_machines,
         human_learning=False, should_humans_adapt=False,
         human_routing="per_agent_imported_distribution",
@@ -871,18 +847,8 @@ def main():
     env.reset()
     print_agent_counts(env)
 
-    if p.get("should_humans_adapt"):
-        print("Warning: should_humans_adapt is ignored by qmix (auto-routed humans); "
-              "humans never learn.")
-    print(
-        "Note: imported human routes do not share JanuX action indices. "
-        "RouteRL observations see the first valid masked action. In saved episode "
-        "files, human action is the imported route ID and human cost_table is the "
-        "imported probability vector. Background buses affect traffic but are not agents.")
-
-    # ─── Auto-routed human baseline ───
     routing_episode = 0
-    pbar = tqdm(total=total_episodes, desc="Auto-routed human baseline")
+    pbar = tqdm(total=total_episodes, desc="auto-routed human baseline")
     for _ in range(p["human_learning_episodes"]):
         sample_human_routes(env, route_catalogs, action_masks, args.env_seed, routing_episode)
         routing_episode += 1
@@ -903,31 +869,40 @@ def main():
 
     od_ids = None
     cont_feats = None
-    cont_feat_dim = 0
     if use_agent_embedding:
         feature_names = p.get("agent_features", ["od", "start_time", "free_flow_time"])
-        print(f"[QMIX-torch] Building agent features: {feature_names}")
-        od_ids, cont_feats, cont_feat_dim = build_agent_features(
-            machines=machines,
-            agents_df=agents_df,
-            catalogs=route_catalogs,
-            features=feature_names,
-            num_od_pairs=num_od_pairs,
-            n_destinations=len(destinations),
-            normalize=True,
-        )
-        print(f"[QMIX-torch] num_od_pairs={num_od_pairs}, od_embed_dim={p.get('od_embed_dim', 8)}, "
-              f"cont_feat_dim={cont_feat_dim}, agent_embed_dim={p.get('agent_embed_dim', 8)}")
+        print(f"[qmix_arh] building agent features: {feature_names}")
+        od_ids, cont_feats, _ = build_agent_features(
+            machines=machines, agents_df=agents_df, catalogs=route_catalogs,
+            features=feature_names, num_od_pairs=num_od_pairs,
+            n_destinations=len(destinations), normalize=True)
+        print(f"[qmix_arh] num_od_pairs={num_od_pairs} "
+              f"od_embed_dim={p.get('od_embed_dim', 8)} "
+              f"agent_embed_dim={p.get('agent_embed_dim', 8)}")
+
+    # Fallbacks so qmix.py-format configs can run without KeyError.
+    eps_init  = p.get("eps_init",  p.get("temp_init",  1.0))
+    eps_decay = p.get("eps_decay", p.get("temp_decay", 0.995))
+    eps_min   = p.get("eps_min",   p.get("temp_min",   0.05))
+
+    # qmix.py has no `hidden`; fall back to a default.
+    hidden = p.get("hidden", [64, 64])
+    
+    # Fallbacks for configs that don't have these keys.
+    state_mode    = p.get("state_mode", "concat")
+    team_reward   = p.get("team_reward", "mean")
+    normalize_obs = p.get("normalize_obs", True)
 
     model = QMIX(
-        obs_dim=obs_dim,
-        n_actions=machines[0].action_space_size,
-        n_agents=len(machines),
-        hidden=p["hidden"],
-        embed=p["embed"],
-        state_mode=p["state_mode"],
-        team_reward=p["team_reward"],
-        loss=p["loss"],
+        state_size=obs_dim,
+        action_space_size=machines[0].action_space_size,
+        num_agents=len(machines),
+        hidden=hidden,
+        mixing_embed_dim=p["mixing_embed_dim"],
+        hypernet_embed=p["hypernet_embed"],
+        state_mode    = state_mode,
+        team_reward= team_reward,
+        use_huber_loss=p["use_huber_loss"],
         use_agent_id=use_agent_id,
         use_agent_embedding=use_agent_embedding,
         num_od_pairs=num_od_pairs,
@@ -937,27 +912,26 @@ def main():
         agent_embed_dim=p.get("agent_embed_dim", 8),
         agent_embed_hidden=p.get("agent_embed_hidden", 32),
         mixer_init_scale_by_n=mixer_init_scale_by_n,
-        normalize_obs=p["normalize_obs"],
+        normalize_obs= normalize_obs,
         lr=p["lr"],
         batch_size=p["batch_size"],
         buffer_size=p["buffer_size"],
         max_grad_norm=p["max_grad_norm"],
-        eps_init=p["eps_init"],
-        eps_decay=p["eps_decay"],
-        eps_min=p["eps_min"],
-        updates_per_episode=p["updates_per_episode"],
-        hyper_hidden=p.get("hyper_hidden", 64),
+        eps_init=eps_init,
+        eps_decay=eps_decay,
+        eps_min=eps_min,
+        num_epochs=p["num_epochs"],
         seed=args.torch_seed,
         device=device,
+        mixer_pre_h_norm=p.get("mixer_pre_h_norm", "sqrt_n"),
+        mixer_activation=p.get("mixer_activation", "leaky_relu"),
+        mixer_leaky_slope=float(p.get("mixer_leaky_slope", 0.01)),
     )
 
-    print(f"[DEBUG] Identity mode: use_agent_id={model.use_agent_id}, "
-          f"use_agent_embedding={model.use_agent_embedding}, "
+    print(f"[qmix_arh] use_agent_id={model.use_agent_id} "
+          f"use_agent_embedding={model.use_agent_embedding} "
           f"mixer_init_scale_by_n={mixer_init_scale_by_n}")
-    if model.use_agent_embedding:
-        print(f"[DEBUG] cont_feat_dim={model.cont_feat_dim}, od_embed_dim={model.od_embed_dim}")
 
-    # ─── AV learning ───
     pbar.set_description("AV learning")
     os.makedirs(plots_folder, exist_ok=True)
     for episode in range(p["training_eps"]):
@@ -974,8 +948,7 @@ def main():
             env.plot_results()
         pbar.update()
 
-    # ─── Testing ───
-    pbar.set_description("Testing")
+    pbar.set_description("testing")
     for _ in range(p["test_eps"]):
         env.reset()
         sample_human_routes(env, route_catalogs, action_masks, args.env_seed, routing_episode)
