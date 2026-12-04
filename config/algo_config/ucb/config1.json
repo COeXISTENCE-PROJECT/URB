@@ -3,11 +3,9 @@
   "training_eps": 4000,
   "ucb_alpha": 1.0,
   "ucb_beta": 2.0,
-  "reward_t_max_factor": 3.0,
   "gamma": 1.0,
   "warmup_episodes": 0,
   "reward_t_min": 2.28,
   "reward_t_max": 12.28,
-  "parameter_sharing": false,
   "update_every": 1
 }

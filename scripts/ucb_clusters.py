@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================
-# FILE: scripts/ucb_clusters.py   (UCB stateless, possible discount factor, CLUSTERED ROUTES ONLY)
-#
+# FILE: scripts/ucb_clusters.py   (stateless UCB, possibly discounted, CLUSTERED ROUTES ONLY)
 # ============================================================
 
 import os
@@ -21,6 +20,7 @@ import argparse
 import ast
 import json
 import logging
+import pickle
 import random
 
 import numpy as np
@@ -65,10 +65,9 @@ class UCB(BaseLearningModel):
         if not (0.0 < self.gamma <= 1.0):
             raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
 
-
         self.counts = np.zeros(self.num_actions, dtype=np.float64)
         self.rewards = np.zeros(self.num_actions, dtype=np.float64)
-        self.visited = np.zeros(self.num_actions, dtype=bool) 
+        self.visited = np.zeros(self.num_actions, dtype=bool)
         self.total_counts = 0.0
 
         self.pending = []
@@ -95,7 +94,7 @@ class UCB(BaseLearningModel):
                 return action
 
         scores = np.full(self.num_actions, -np.inf)
-        log_n = np.log(max(float(self.total_counts), 2.0))    
+        log_n = np.log(max(float(self.total_counts), 2.0))
         for a in valid_actions:
             if not self.visited[a]:
                 continue
@@ -124,7 +123,7 @@ class UCB(BaseLearningModel):
         self.last_action = None
 
     def learn(self):
-        # D-UCB: all arms forget at each observation
+        # D-UCB: all arms forget at each observation (gamma = 1.0 -> plain cumulative UCB)
         for a, r in self.pending:
             if self.gamma < 1.0:
                 self.counts *= self.gamma
@@ -198,7 +197,7 @@ def _parse_bool(val):
 
 
 # ---------------------------------------------------------------------------
-# Main script 
+# Main script
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -255,13 +254,6 @@ if __name__ == "__main__":
     random.seed(env_seed)
     np.random.seed(env_seed)
 
-    device = (
-        torch.device(0)
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
-    print("Device is: ", device)
-
     # Parameter setting
     params = dict()
     with open(f"../config/algo_config/{ALGORITHM}/{alg_config}.json") as f:
@@ -277,14 +269,7 @@ if __name__ == "__main__":
     params.pop("desc", None)
     del alg_params, env_params, task_params
 
-    # parameter_sharing is not supported by the stateless UCB (like in ucb_arh.py)
-    if _parse_bool(params.get("parameter_sharing", False)):
-        print("[UCB] WARNING: parameter_sharing=True is not supported in stateless UCB. "
-              "Forcing to False.")
-    params["parameter_sharing"] = False
-    parameter_sharing = False
-
-    # Clustered routes mandatory for this script (ucb_clusters.py)
+    # Clustered routes are mandatory for this script (no JanuX fallback)
     if not _parse_bool(params.get("use_clustered_routes", False)):
         raise ValueError(
             "ucb_clusters.py only works with clustered routes: set "
@@ -297,16 +282,15 @@ if __name__ == "__main__":
     for key, value in params.items():
         globals()[key] = value
 
-
     observation_type = params.get(
         "observation_type",
         params.get("observations", "previous_agents_plus_start_time"),
     )
 
-    # UCB hyperparameters
+    # UCB hyperparameters (tables are always independent: one UCB table per AV)
     ucb_alpha = float(params.get("ucb_alpha", 1.0))
     ucb_beta = float(params.get("ucb_beta", 2.0))
-    gamma = float(params.get("gamma", 1.0))            
+    gamma = float(params.get("gamma", 1.0))  # 1.0 = no discount (plain UCB); < 1.0 = discounted UCB
     update_every = int(params.get("update_every", 1))
     warmup_episodes = int(params.get("warmup_episodes", 5))
     manual_t_min = params.get("reward_t_min", None)
@@ -340,13 +324,12 @@ if __name__ == "__main__":
     agents_df = pd.read_csv(agents_csv_path)
     num_agents = len(agents_df)
     simulation_timesteps = max(180, int(agents_df["start_time"].max()) + 1)
-    if os.path.exists(agents_csv_path):
-        os.makedirs(records_folder, exist_ok=True)
-        new_agents_csv_path = os.path.join(records_folder, "agents.csv")
-        with open(agents_csv_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-        with open(new_agents_csv_path, 'w', encoding='utf-8') as f:
-            f.write(content)
+    os.makedirs(records_folder, exist_ok=True)
+    new_agents_csv_path = os.path.join(records_folder, "agents.csv")
+    with open(agents_csv_path, 'r', encoding='utf-8') as f:
+        content = f.read()
+    with open(new_agents_csv_path, 'w', encoding='utf-8') as f:
+        f.write(content)
 
     num_machines = int(num_agents * ratio_machines)
     total_episodes = human_learning_episodes + training_eps + test_eps
@@ -356,9 +339,9 @@ if __name__ == "__main__":
     if args.project is not None:
         dump_config["project"] = args.project
 
-    # Clustered routes : masks + paths
+    # Clustered routes: action masks + pregenerated paths/routes
     route_set_dir = os.path.join(custom_network_folder, "clustered_routes", route_set)
-    validate_clustered_route_set(network, route_set_dir)   # erreur explicite si absent/incomplet
+    validate_clustered_route_set(network, route_set_dir)   # explicit error if missing/incomplete
     clustered_loader = ClusteredRoutesLoader(
         network,
         custom_network_folder,
@@ -372,7 +355,7 @@ if __name__ == "__main__":
     if action_masks is None:
         raise RuntimeError("Clustered route set produced no action masks.")
 
-
+    # The masks must cover the whole demand
     demand_ods = set(agents_df[["origin", "destination"]].itertuples(index=False, name=None))
     missing_masks = sorted(demand_ods.difference(action_masks))
     empty_masks = sorted(od_ for od_ in demand_ods if od_ in action_masks and not action_masks[od_].any())
@@ -397,7 +380,7 @@ if __name__ == "__main__":
     dump_config["use_clustered_routes"] = use_clustered_routes
     dump_config["use_action_masks"] = True
     dump_config["shuffle"] = shuffle
-    dump_config["parameter_sharing"] = parameter_sharing
+    dump_config["parameter_sharing"] = False  # UCB tables are always independent (one per AV)
     dump_config["observation_type"] = observation_type
     dump_config["ucb_alpha"] = ucb_alpha
     dump_config["ucb_beta"] = ucb_beta
@@ -480,7 +463,7 @@ if __name__ == "__main__":
     machines = list(env.machine_agents)
     num_actions = machines[0].action_space_size
 
-    # ---- Reward bounds (to normalize the reward in [0, 1]) ----
+    # ---- Reward bounds (to normalize the reward in [0, 1]; travel times are in minutes) ----
     if use_manual_bounds:
         reward_t_min = float(manual_t_min)
         reward_t_max = float(manual_t_max)
@@ -501,6 +484,8 @@ if __name__ == "__main__":
             reward_t_max = reward_t_min + 10.0
         print(f"[UCB] Warm-up bounds (p5/p95 of {len(times)} obs): "
               f"t_min={reward_t_min:.2f}, t_max={reward_t_max:.2f}")
+        print(f"[UCB]   observed min={times.min():.2f}, "
+              f"median={np.median(times):.2f}, max={times.max():.2f}")
     else:
         raise ValueError(
             "No reward bounds: set reward_t_min/reward_t_max in the algo config "
@@ -511,7 +496,7 @@ if __name__ == "__main__":
     with open(exp_config_path, 'w', encoding='utf-8') as f:
         json.dump(dump_config, f, indent=4)
 
-    # Assign policies to machine agents
+    # Assign one independent UCB to each machine agent
     agent_lookup = {}
     for agent in machines:
         model = UCB(
@@ -547,16 +532,17 @@ if __name__ == "__main__":
 
         completed_episode = episode + 1
         if should_save_model_snapshot(completed_episode, training_eps, save_model_every):
-            torch.save(
-                {
-                    "training_episode": completed_episode,
-                    "models": {
-                        str(agent.id): agent.model.state_dict()
-                        for agent in env.machine_agents
+            with open(model_snapshot_path(records_folder, completed_episode, "pkl"), "wb") as f:
+                pickle.dump(
+                    {
+                        "training_episode": completed_episode,
+                        "models": {
+                            str(agent.id): agent.model.state_dict()
+                            for agent in env.machine_agents
+                        },
                     },
-                },
-                model_snapshot_path(records_folder, completed_episode, "pt"),
-            )
+                    f,
+                )
 
         if episode % plot_every == 0:
             _safe_plot(env)

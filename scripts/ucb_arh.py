@@ -1,6 +1,5 @@
 # ============================================================
-# FILE: scripts/ucb_arh.py   (possible Discounted UCB)
-
+# FILE: scripts/ucb_arh.py   (stateless UCB, possibly discounted, auto-routed humans)
 # ============================================================
 
 import matplotlib
@@ -60,14 +59,13 @@ class UCB(BaseLearningModel):
             self.t_max = self.t_min + 1.0
         self.alpha = float(alpha)
         self.beta = float(beta)
-        self.gamma = float(gamma)                                   
-        if not (0.0 < self.gamma <= 1.0):                           
+        self.gamma = float(gamma)
+        if not (0.0 < self.gamma <= 1.0):
             raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
-
 
         self.counts = np.zeros(self.num_actions, dtype=np.float64)
         self.rewards = np.zeros(self.num_actions, dtype=np.float64)
-        self.visited = np.zeros(self.num_actions, dtype=bool)   
+        self.visited = np.zeros(self.num_actions, dtype=bool)
         self.total_counts = 0.0
 
         self.pending = []
@@ -78,7 +76,6 @@ class UCB(BaseLearningModel):
         return float(np.clip(value, 0.0, 1.0))
 
     def act(self, observation, action_mask=None):
-
         valid_actions = [
             a for a in range(self.num_actions)
             if action_mask is None or bool(action_mask[a])
@@ -88,18 +85,18 @@ class UCB(BaseLearningModel):
             return 0
 
         if self.alpha > 0:
-            unvisited = [a for a in valid_actions if not self.visited[a]]   
+            unvisited = [a for a in valid_actions if not self.visited[a]]
             if len(unvisited) > 0:
                 action = int(np.random.choice(unvisited))
                 self.last_action = action
                 return action
 
         scores = np.full(self.num_actions, -np.inf)
-        log_n = np.log(max(float(self.total_counts), 2.0))          
+        log_n = np.log(max(float(self.total_counts), 2.0))
         for a in valid_actions:
-            if not self.visited[a]:                                 
+            if not self.visited[a]:
                 continue
-            n_a = max(float(self.counts[a]), 1e-12)               
+            n_a = max(float(self.counts[a]), 1e-12)
             mean = self.rewards[a] / n_a
             bonus = self.alpha * np.sqrt(self.beta * log_n / n_a)
             scores[a] = mean + bonus
@@ -124,7 +121,7 @@ class UCB(BaseLearningModel):
         self.last_action = None
 
     def learn(self):
-        #  D-UCB : all pending rewards are discounted before updating counts and rewards
+        # D-UCB: all arms forget at each observation (gamma = 1.0 -> plain UCB)
         for a, r in self.pending:
             if self.gamma < 1.0:
                 self.counts *= self.gamma
@@ -139,11 +136,11 @@ class UCB(BaseLearningModel):
         return {
             "counts": self.counts.copy(),
             "rewards": self.rewards.copy(),
-            "visited": self.visited.copy(),                 
+            "visited": self.visited.copy(),
             "total_counts": float(self.total_counts),
             "alpha": float(self.alpha),
             "beta": float(self.beta),
-            "gamma": float(self.gamma),                        
+            "gamma": float(self.gamma),
             "t_min": float(self.t_min),
             "t_max": float(self.t_max),
         }
@@ -332,14 +329,6 @@ def _safe_plot(env):
 # Entry point
 # ---------------------------------------------------------------------------
 
-def _parse_bool(val):
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.lower() == "true"
-    return bool(val)
-
-
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     os.chdir(here)
@@ -360,7 +349,7 @@ def main():
     add_model_snapshot_argument(parser)
     args = parser.parse_args()
 
-    algorithm = "ucb"  
+    algorithm = "ucb"
     network = args.net
     route_set = resolve_route_set(network, args.route_set)
     save_model_every = args.save_model_every
@@ -394,22 +383,22 @@ def main():
             p.update(json.load(f))
     p.pop("desc", None)
 
-    if _parse_bool(p.get("parameter_sharing", False)):
-        print("[UCB] WARNING: parameter_sharing=True is not supported in stateless UCB (V1/V2). "
-              "Forcing to False.")
-        p["parameter_sharing"] = False
-
+    # UCB hyperparameters (tables are always independent: one UCB table per AV)
     ucb_alpha = float(p.get("ucb_alpha", 1.0))
     ucb_beta = float(p.get("ucb_beta", 2.0))
-    gamma = float(p.get("gamma", 1.0))                              #default is 1.0:no discount , if <1.0 then discounted UCB
-    reward_t_max_factor = float(p.get("reward_t_max_factor", 3.0))
+    gamma = float(p.get("gamma", 1.0))  # 1.0 = no discount (plain UCB); < 1.0 = discounted UCB
     update_every = int(p.get("update_every", 1))
     warmup_episodes = int(p.get("warmup_episodes", 5))
     manual_t_min = p.get("reward_t_min", None)
     manual_t_max = p.get("reward_t_max", None)
     use_manual_bounds = manual_t_min is not None and manual_t_max is not None
 
-    if gamma >= 1.0:                                            
+    observation_type = p.get(
+        "observation_type",
+        p.get("observations", "previous_agents_plus_start_time"),
+    )
+
+    if gamma >= 1.0:
         print("Classic UCB gamma=1.0.")
     else:
         print(f"Discounted UCB: gamma={gamma} "
@@ -502,8 +491,8 @@ def main():
         background_bus_count=len(background_ids), route_set=route_set,
         number_of_paths=number_of_paths, use_clustered_routes=True,
         use_action_masks=True, framework="numpy",
-        ucb_alpha=ucb_alpha, ucb_beta=ucb_beta, gamma=gamma,        # [V2]
-        reward_t_max_factor=reward_t_max_factor,
+        observation_type=observation_type,
+        ucb_alpha=ucb_alpha, ucb_beta=ucb_beta, gamma=gamma,
         parameter_sharing=False, update_every=update_every,
         warmup_episodes=warmup_episodes,
     )
@@ -527,7 +516,7 @@ def main():
             },
             "machine_parameters": {
                 "behavior": p["av_behavior"],
-                "observation_type": p["observations"],
+                "observation_type": observation_type,
             },
         },
         environment_parameters={"save_every": p["save_every"]},
@@ -581,7 +570,7 @@ def main():
     machines = list(env.machine_agents)
     num_actions = machines[0].action_space_size
 
-    # ---- Reward bounds ----
+    # ---- Reward bounds (travel times are in minutes) ----
     if use_manual_bounds:
         reward_t_min = float(manual_t_min)
         reward_t_max = float(manual_t_max)
@@ -596,35 +585,21 @@ def main():
             routing_episode, pbar=warmup_pbar,
         )
         warmup_pbar.close()
-        if warmup_times:
-            times = np.asarray(warmup_times, dtype=np.float64)
-            reward_t_min = float(np.percentile(times, 5))
-            reward_t_max = float(np.percentile(times, 95))
-            if reward_t_max - reward_t_min < 10.0:
-                reward_t_max = reward_t_min + 10.0
-            print(f"[UCB] Warm-up bounds (p5/p95 of {len(times)} obs): "
-                  f"t_min={reward_t_min:.2f}s, t_max={reward_t_max:.2f}s")
-            print(f"[UCB]   observed min={times.min():.2f}s, "
-                  f"median={np.median(times):.2f}s, max={times.max():.2f}s")
-        else:
+        if not warmup_times:
             raise RuntimeError("[UCB] Warm-up produced no travel times.")
-    else:
-        all_ffts = [
-            route["free_flow_time"]
-            for catalog in route_catalogs.values()
-            for route in catalog
-            if route.get("free_flow_time", 0.0) > 0
-        ]
-        if not all_ffts:
-            raise ValueError(
-                "No free_flow_time values found and no warm-up/manual bounds. "
-                "Set warmup_episodes>0 or reward_t_min/reward_t_max in the config."
-            )
-        ff_min = float(min(all_ffts))
-        reward_t_min = 0.5 * ff_min
-        reward_t_max = reward_t_max_factor * ff_min
-        print(f"[UCB] Free-flow-based bounds (fallback): "
+        times = np.asarray(warmup_times, dtype=np.float64)
+        reward_t_min = float(np.percentile(times, 5))
+        reward_t_max = float(np.percentile(times, 95))
+        if reward_t_max - reward_t_min < 10.0:
+            reward_t_max = reward_t_min + 10.0
+        print(f"[UCB] Warm-up bounds (p5/p95 of {len(times)} obs): "
               f"t_min={reward_t_min:.2f}, t_max={reward_t_max:.2f}")
+        print(f"[UCB]   observed min={times.min():.2f}, "
+              f"median={np.median(times):.2f}, max={times.max():.2f}")
+    else:
+        raise ValueError(
+            "No reward bounds: set reward_t_min/reward_t_max in the algo config "
+            "or warmup_episodes > 0.")
 
     dump_config["reward_t_min"] = reward_t_min
     dump_config["reward_t_max"] = reward_t_max
@@ -636,7 +611,7 @@ def main():
         print(f"[UCB] pulls_per_arm = {pulls_per_arm:.1f} "
               f"(N_AVs={num_machines}, K={number_of_paths}, training_eps={p['training_eps']})")
 
-    # ---- Assign (discounted) UCB to each machine ----
+    # ---- Assign one independent UCB to each machine ----
     agent_models = {}
     for agent in machines:
         agent_models[str(agent.id)] = UCB(
@@ -645,7 +620,7 @@ def main():
             t_max=reward_t_max,
             alpha=ucb_alpha,
             beta=ucb_beta,
-            gamma=gamma,                                           
+            gamma=gamma,
         )
     print(f"[UCB] Initialized {len(agent_models)} UCB models (K={num_actions}, gamma={gamma}).")
 
