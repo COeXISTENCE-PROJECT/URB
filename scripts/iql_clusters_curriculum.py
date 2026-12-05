@@ -211,7 +211,6 @@ if __name__ == "__main__":
     exp_config_path = os.path.join(records_folder, "exp_config.json")
     dump_config = params.copy()
     unused_params = (
-        "ratio_machines",
         "human_alpha",
         "human_beta",
         "human_beta_randomness",
@@ -256,6 +255,7 @@ if __name__ == "__main__":
     dump_config["algorithm"] = ALGORITHM
     dump_config["num_agents"] = num_agents
     dump_config["num_machines"] = num_machines
+    dump_config["ratio_machines"] = num_machines / num_agents
     dump_config["initial_num_machines"] = new_machines_after_mutation
     dump_config["use_clustered_routes"] = use_clustered_routes
     dump_config["use_action_masks"] = action_masks is not None
