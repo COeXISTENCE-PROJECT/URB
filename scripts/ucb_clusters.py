@@ -287,6 +287,8 @@ if __name__ == "__main__":
         params.get("observations", "previous_agents_plus_start_time"),
     )
 
+    params.pop("observation_type", None)
+    params["observations"] = observation_type
     # UCB hyperparameters (tables are always independent: one UCB table per AV)
     ucb_alpha = float(params.get("ucb_alpha", 1.0))
     ucb_beta = float(params.get("ucb_beta", 2.0))
@@ -380,8 +382,6 @@ if __name__ == "__main__":
     dump_config["use_clustered_routes"] = use_clustered_routes
     dump_config["use_action_masks"] = True
     dump_config["shuffle"] = shuffle
-    dump_config["parameter_sharing"] = False  # UCB tables are always independent (one per AV)
-    dump_config["observation_type"] = observation_type
     dump_config["ucb_alpha"] = ucb_alpha
     dump_config["ucb_beta"] = ucb_beta
     dump_config["gamma"] = gamma

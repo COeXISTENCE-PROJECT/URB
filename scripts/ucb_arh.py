@@ -397,6 +397,9 @@ def main():
         "observation_type",
         p.get("observations", "previous_agents_plus_start_time"),
     )
+    
+    p.pop("observation_type", None)
+    p["observations"] = observation_type
 
     if gamma >= 1.0:
         print("Classic UCB gamma=1.0.")
@@ -490,10 +493,10 @@ def main():
         background_traffic_file=f"networks/{network}/background_buses.rou.xml",
         background_bus_count=len(background_ids), route_set=route_set,
         number_of_paths=number_of_paths, use_clustered_routes=True,
-        use_action_masks=True, framework="numpy",
-        observation_type=observation_type,
+        use_action_masks=True,
+        shuffle=False,
         ucb_alpha=ucb_alpha, ucb_beta=ucb_beta, gamma=gamma,
-        parameter_sharing=False, update_every=update_every,
+        update_every=update_every,
         warmup_episodes=warmup_episodes,
     )
     if save_model_every is not None:
