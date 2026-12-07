@@ -789,7 +789,7 @@ def main():
         background_traffic_file=f"networks/{network}/background_buses.rou.xml",
         background_bus_count=len(background_ids), route_set=route_set,
         number_of_paths=number_of_paths, use_clustered_routes=True,
-        use_action_masks=True, framework="torch")
+        use_action_masks=True)
     if save_model_every is not None:
         dump_config["save_model_every"] = save_model_every
     with open(os.path.join(records_folder, "exp_config.json"), "w", encoding="utf-8") as f:
