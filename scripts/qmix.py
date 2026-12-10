@@ -557,6 +557,61 @@ def run_episode(env, model, agent_index, learn):
     return rewards
 
 
+def _selfish_component(behavior) -> float:
+    """checks the selfish coefficient of `av_behavior`.
+
+    Accepts either list of 4 floats (custom behaviors): value is behavior[0], or predefined behavior name
+    """
+    if behavior is None:
+        raise SystemExit(
+            "[qmix_arh] av_behavior is missing from the config. "
+            "QMIX requires a behavior without any selfish component."
+        )
+
+    if isinstance(behavior, (list, tuple)):
+        if len(behavior) != 4:
+            raise SystemExit(
+                f"[qmix_arh] av_behavior={behavior!r} has {len(behavior)} "
+                f"components; expected exactly 4 "
+                f"(self_comp, group_comp, human_comp, all_comp)."
+            )
+        try:
+            return float(behavior[0])
+        except (TypeError, ValueError):
+            raise SystemExit(
+                f"[qmix_arh] av_behavior[0]={behavior[0]!r} is not numeric."
+            )
+
+    name_to_self_comp = {
+        "selfish": -1.0,
+        "competitive": -2.0,
+        "collaborative": -0.5,
+        "cooperative": 0.0,
+        "social": -0.5,
+        "altruistic": 0.0,
+        "malicious": 0.0,
+        "collectivist": -0.1,
+        "militant": 0.0,
+    }
+    b = str(behavior).strip().lower()
+    if b in name_to_self_comp:
+        return name_to_self_comp[b]
+
+    raise SystemExit(
+        f"[qmix_arh] unknown av_behavior={behavior!r}. "
+        f"Known names: {sorted(name_to_self_comp.keys())}."
+    )
+
+
+def _require_no_selfish_behavior(behavior) -> None:
+    """Exit with error if av_behavior has a non-zero selfish component."""
+    selfish = _selfish_component(behavior)
+    if selfish != 0.0:
+        raise SystemExit(
+            f"[qmix_arh] av_behavior={behavior!r} has a non-zero selfish component "
+            f"Change av_behavior in your task config and retry."
+        )
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument('--id', type=str, required=True)
@@ -615,6 +670,10 @@ if __name__ == "__main__":
     del params["desc"], env_params, task_params
     for key, value in params.items():
         globals()[key] = value
+    
+    
+    _require_no_selfish_behavior(params.get("av_behavior"))
+
 
     custom_network_folder = f"../networks/{network}"
     phases = [1, human_learning_episodes, int(training_eps) + human_learning_episodes]
