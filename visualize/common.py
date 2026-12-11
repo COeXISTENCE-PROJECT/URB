@@ -19,7 +19,7 @@ def load_style():
     return style
 
 
-def phase_means(files):
+def read_phase(files):
     episodes = []
     for file in files:
         episode = pd.read_csv(file, usecols=["id", "kind", "travel_time"]).set_index("id").sort_index()
@@ -32,6 +32,11 @@ def phase_means(files):
         if episodes and not episode["kind"].equals(episodes[0]["kind"]):
             raise ValueError(f"Agent IDs or types changed within the phase at {file}")
         episodes.append(episode)
+    return episodes
+
+
+def phase_means(files):
+    episodes = read_phase(files)
     means = pd.concat(episodes)["travel_time"].groupby(level="id").mean()
     return episodes[0][["kind"]].assign(travel_time=means)
 
@@ -53,19 +58,24 @@ def experiment_episodes(experiment_id):
     return config, episodes, pre_end, training_start, test_start, test_end
 
 
-def load_travel_times(experiment_id, baseline_days):
+def evaluation_episodes(experiment_id, baseline_days):
     config, episodes, pre_end, _, test_start, test_end = experiment_episodes(experiment_id)
-    pre_files = [path for day, path in episodes if pre_end - baseline_days < day <= pre_end]
-    test_files = [path for day, path in episodes if test_start <= day <= test_end]
-    if not pre_files or not test_files:
+    baseline = [(day, path) for day, path in episodes if pre_end - baseline_days < day <= pre_end]
+    testing = [(day, path) for day, path in episodes if test_start <= day <= test_end]
+    if not baseline or not testing:
         raise ValueError(f"{experiment_id} needs saved episodes in both the baseline and testing windows")
+    return config, baseline, testing
 
-    before, after = phase_means(pre_files), phase_means(test_files)
+
+def load_travel_times(experiment_id, baseline_days):
+    config, baseline, testing = evaluation_episodes(experiment_id, baseline_days)
+    before = phase_means([path for _, path in baseline])
+    after = phase_means([path for _, path in testing])
     if not before.index.equals(after.index) or len(before) != int(config.get("num_agents", len(before))):
         raise ValueError(f"{experiment_id} has incomplete or unmatched agent IDs across phases")
 
     times = before.join(after, lsuffix="_before", rsuffix="_after")
-    print(f"{experiment_id}: {len(pre_files)} saved baseline episodes, {len(test_files)} saved test episodes")
+    print(f"{experiment_id}: {len(baseline)} saved baseline episodes, {len(testing)} saved test episodes")
     return times
 
 

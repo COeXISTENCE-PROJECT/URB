@@ -17,7 +17,8 @@
         "travel_times": [8, 5],
         "cohorts": [10, 5],
         "comparison": [9, 9],
-        "training": [10, 5]
+        "training": [10, 5],
+        "outcome_comparison": [10.5, 6.7]
     },
     "colors": {
         "before": "#7D8794",
@@ -36,6 +37,15 @@
     "outlier_tail_fraction": 0.02,
     "kde": {"bw_adjust": 0.9, "cut": 0, "fill": true, "alpha": 0.18, "linewidth": 1.5},
     "kde_mean": {"linestyle": "--", "linewidth": 1.4},
+    "outcome_comparison": {
+        "agent_interval_fraction": 0.8,
+        "gap_color": "#694C8C",
+        "agent_color": "#005B9A",
+        "network_color": "#AB3B1F",
+        "interval": {"linewidth": 3.5, "alpha": 0.5},
+        "marker": {"s": 30, "zorder": 3},
+        "value_fontsize": 10
+    },
     "training_curve": {
         "confidence_level": 0.95,
         "window_saved_episodes": null,
