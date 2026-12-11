@@ -9,6 +9,7 @@ from pettingzoo.utils.wrappers import BaseWrapper
 
 
 DEFAULT_ROUTE_SETS_BY_NETWORK = {
+    "luxembourg_hesperange_small": "luxembourg_hesperange_small-default-kmeans-4",
     "ingolstadt_custom": "default-pre-integration",
     "ingolstadt_custom2": "default-pre-integration",
     "saint_arnoult": "saint_arnoult-default-kmeans-4",
