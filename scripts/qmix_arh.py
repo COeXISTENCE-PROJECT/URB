@@ -19,6 +19,30 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import importlib
+from types import SimpleNamespace
+
+
+def _import_machine_agent():
+    """Locate MachineAgent in routerl fallback if path may vary across versions."""
+    for mod_name in (
+        "routerl.environment.agent",
+        "routerl.agents.agent",
+        "routerl.agent",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            if hasattr(mod, "MachineAgent"):
+                return mod.MachineAgent
+        except ImportError:
+            continue
+    raise ImportError(
+        "[qmix_arh] MachineAgent not found in routerl. "
+        "Add the correct module path to _import_machine_agent()."
+    )
+
+
+_MachineAgent = _import_machine_agent()
 
 class RunningNorm:
     """Online mean/std normalizer with clipping to [-10, 10]."""
@@ -604,57 +628,35 @@ def sample_human_routes(env, catalogs, action_masks, env_seed, episode):
 
 
 def _behavior_to_coeffs(behavior) -> tuple:
-    """Return the 4 coefs (tuple) (self, group, human, all) for av_behavior
-
-    Accepts  4 floats (custom behaviors) or a predefined
-    behavior name (like selfish)
+    """Return (self, group, human, all) coefficients via RouteRL's table in agent.py
     """
     if behavior is None:
         raise SystemExit(
             "[qmix_arh] av_behavior is missing from the config."
         )
 
-    if isinstance(behavior, (list, tuple)):
-        if len(behavior) != 4:
-            raise SystemExit(
-                f"[qmix_arh] av_behavior={behavior!r} has {len(behavior)} "
-                f"components; expected exactly 4 "
-                f"(self_comp, group_comp, human_comp, all_comp)."
-            )
-        try:
-            return tuple(float(x) for x in behavior)
-        except (TypeError, ValueError):
-            raise SystemExit(
-                f"[qmix_arh] av_behavior={behavior!r} has non-numeric coefficients"
-            )
+    stub = SimpleNamespace(behavior=behavior)
+    try:
+        coeffs = _MachineAgent._get_reward_coefs(stub)
+    except ValueError as exc:
+        raise SystemExit(
+            f"[qmix_arh] unknown av_behavior={behavior!r}: {exc}"
+        )
+    except AttributeError as exc:
+        raise SystemExit(
+            "[qmix_arh] RouteRL no longer exposes MachineAgent._get_reward_coefs"
+            "update _behavior_to_coeffs. "
+            f"Original error: {exc}"
+        )
 
-    name_to_coeffs = {
-        "selfish":       (-1.0,  0.0, 0.0,  0.0),
-        "competitive":   (-2.0,  0.0, 1.0,  0.0),
-        "collaborative": (-0.5, -0.5, 0.0,  0.0),
-        "cooperative":   ( 0.0, -1.0, 0.0,  0.0),
-        "social":        (-0.5,  0.0, 0.0, -0.5),
-        "altruistic":    ( 0.0,  0.0, 0.0, -1.0),
-        "malicious":     ( 0.0,  0.0, 1.0,  0.0),
-        "collectivist":  (-0.1, -0.9, 0.0,  0.0),
-        "militant":      ( 0.0, -2.0, 1.0,  0.0),
-    }
-    b = str(behavior).strip().lower()
-    if b in name_to_coeffs:
-        return name_to_coeffs[b]
-
-    raise SystemExit(
-        f"[qmix_arh] unknown av_behavior={behavior!r}. "
-        f"Known names: {sorted(name_to_coeffs.keys())}."
-    )
-
+    return tuple(float(x) for x in coeffs)
 
 
 
 def _require_no_selfish_behavior(behavior) -> tuple:
-    """print warning and convert av_behavior so it has no selfish component.
+    """ selfish coefficient (a) into the group one (b).
 
-        [a, b, c, d]  ->  [0, a+b, c, d]
+    [a, b, c, d]  ->  [0, a+b, c, d]
 
     """
     coeffs = _behavior_to_coeffs(behavior)
