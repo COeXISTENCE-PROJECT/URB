@@ -1,0 +1,10 @@
+{
+    "desc": " For new networks, warmup_episodes > 0 is recommended to calibrate the reward bounds reward_t_min / reward_t_max.",
+    "training_eps": 10,
+    "ucb_alpha": 1.0,
+    "ucb_beta": 2.0,
+    "gamma": 1.0,
+    "warmup_episodes": 3,
+    "update_every": 1
+}
+

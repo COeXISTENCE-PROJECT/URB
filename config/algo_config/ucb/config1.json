@@ -1,0 +1,11 @@
+{
+  "desc": "Plain UCB stateless, one table per AV. Exploration coefficient c = ucb_alpha * sqrt(ucb_beta) = 1.414. gamma = 1.0 (no effective memory). Rewards normalized to [0, 1] with manual bounds reward_t_min / reward_t_max (calibrated for ingolstadt21_10_30; for another network use warmup_episodes > 0 and remove the manual bounds).",
+  "training_eps": 4000,
+  "ucb_alpha": 1.0,
+  "ucb_beta": 2.0,
+  "gamma": 1.0,
+  "warmup_episodes": 0,
+  "reward_t_min": 2.28,
+  "reward_t_max": 12.28,
+  "update_every": 1
+}
