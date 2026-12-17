@@ -557,15 +557,15 @@ def run_episode(env, model, agent_index, learn):
     return rewards
 
 
-def _selfish_component(behavior) -> float:
-    """checks the selfish coefficient of `av_behavior`.
+def _behavior_to_coeffs(behavior) -> tuple:
+    """Return the 4 coefs (tuple) (self, group, human, all) for av_behavior
 
-    Accepts either list of 4 floats (custom behaviors): value is behavior[0], or predefined behavior name
+    Accepts  4 floats (custom behaviors) or a predefined
+    behavior name (like selfish)
     """
     if behavior is None:
         raise SystemExit(
-            "[qmix_arh] av_behavior is missing from the config. "
-            "QMIX requires a behavior without any selfish component."
+            "[qmix_arh] av_behavior is missing from the config."
         )
 
     if isinstance(behavior, (list, tuple)):
@@ -576,41 +576,71 @@ def _selfish_component(behavior) -> float:
                 f"(self_comp, group_comp, human_comp, all_comp)."
             )
         try:
-            return float(behavior[0])
+            return tuple(float(x) for x in behavior)
         except (TypeError, ValueError):
             raise SystemExit(
-                f"[qmix_arh] av_behavior[0]={behavior[0]!r} is not numeric."
+                f"[qmix_arh] av_behavior={behavior!r} has non-numeric coefficients"
             )
 
-    name_to_self_comp = {
-        "selfish": -1.0,
-        "competitive": -2.0,
-        "collaborative": -0.5,
-        "cooperative": 0.0,
-        "social": -0.5,
-        "altruistic": 0.0,
-        "malicious": 0.0,
-        "collectivist": -0.1,
-        "militant": 0.0,
+    name_to_coeffs = {
+        "selfish":       (-1.0,  0.0, 0.0,  0.0),
+        "competitive":   (-2.0,  0.0, 1.0,  0.0),
+        "collaborative": (-0.5, -0.5, 0.0,  0.0),
+        "cooperative":   ( 0.0, -1.0, 0.0,  0.0),
+        "social":        (-0.5,  0.0, 0.0, -0.5),
+        "altruistic":    ( 0.0,  0.0, 0.0, -1.0),
+        "malicious":     ( 0.0,  0.0, 1.0,  0.0),
+        "collectivist":  (-0.1, -0.9, 0.0,  0.0),
+        "militant":      ( 0.0, -2.0, 1.0,  0.0),
     }
     b = str(behavior).strip().lower()
-    if b in name_to_self_comp:
-        return name_to_self_comp[b]
+    if b in name_to_coeffs:
+        return name_to_coeffs[b]
 
     raise SystemExit(
         f"[qmix_arh] unknown av_behavior={behavior!r}. "
-        f"Known names: {sorted(name_to_self_comp.keys())}."
+        f"Known names: {sorted(name_to_coeffs.keys())}."
     )
 
 
-def _require_no_selfish_behavior(behavior) -> None:
-    """Exit with error if av_behavior has a non-zero selfish component."""
-    selfish = _selfish_component(behavior)
-    if selfish != 0.0:
-        raise SystemExit(
-            f"[qmix_arh] av_behavior={behavior!r} has a non-zero selfish component "
-            f"Change av_behavior in your task config and retry."
-        )
+
+
+def _require_no_selfish_behavior(behavior) -> tuple:
+    """print warning and convert av_behavior so it has no selfish component.
+
+        [a, b, c, d]  ->  [0, a+b, c, d]
+
+    """
+    coeffs = _behavior_to_coeffs(behavior)
+    a, b, c, d = coeffs
+
+    if a == 0.0:
+        return coeffs
+
+    converted = (0.0, a + b, c, d)
+
+    lines = [
+        "QMIX needs a team reward: no selfish component allowed.",
+        "",
+        "Averaging the selfish component into the group component:",
+        f"    {list(coeffs)}  -->  {list(converted)}",
+        "",
+        "The selfish coefficient (a) is set to 0 and added to the",
+        "group coefficient (b). Coefficients c (human) and d (all)",
+        "are kept unchanged.",
+        "",
+        "Stored as `team_reward_coeff` in exp_config.json.",
+    ]
+    width = max(len(line) for line in lines)
+    bar = "═" * (width + 4)
+    print()
+    print(f"╔{bar}╗")
+    for line in lines:
+        print(f"║  {line.ljust(width)}  ║")
+    print(f"╚{bar}╝")
+    print()
+
+    return converted
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -671,8 +701,8 @@ if __name__ == "__main__":
     for key, value in params.items():
         globals()[key] = value
     
-    
-    _require_no_selfish_behavior(params.get("av_behavior"))
+    av_behavior_coeffs = _require_no_selfish_behavior(params.get("av_behavior"))
+    params["team_reward_coeff"] = list(av_behavior_coeffs)
 
 
     custom_network_folder = f"../networks/{network}"
