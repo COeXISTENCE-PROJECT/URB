@@ -82,7 +82,7 @@ def test_python_script_execution(script_path):
                 "--alg-conf", "test", 
                 "--env-conf", "test", 
                 "--task-conf", "test", 
-                "--net", "ingolstadt21"],
+                "--net", "ingolstadt21_10_30"],
                 capture_output=True, text=True, check=True, cwd=script_path.parent
             )
             print(f"[DEBUG] Successfully executed {script_path}")
