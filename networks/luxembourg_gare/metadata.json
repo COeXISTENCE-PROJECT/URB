@@ -1,0 +1,86 @@
+{
+  "name": "luxembourg_gare",
+  "description": "luxembourg_gare (Gare/station district, 6900-7950 x 5400-6300 m, 7:45-8:30) grown along every outside detour up to 700 m that a split vehicle takes (--close-gaps-m 700): south loop plus a western loop, no vehicle is more than one agent",
+  "source": "LuST Scenario (Luxembourg SUMO Traffic)",
+  "generation": {
+    "tool": "build_lux_crop.py",
+    "entry_estimator": "vehroute",
+    "outside_insertion": "base_desired_best",
+    "tls_mode": "static",
+    "sim_preset": "lust_ref"
+  },
+  "bounding_box": {
+    "x_min": 6900.0,
+    "x_max": 7950.0,
+    "y_min": 5400.0,
+    "y_max": 6300.0,
+    "width_m": 1050.0,
+    "height_m": 900.0
+  },
+  "crop_shape": {
+    "base": "rectangle",
+    "gap_closure": {
+      "max_gap_m": 700.0,
+      "min_support": 1,
+      "iterations": 3,
+      "edges_added": 61,
+      "split_vehicles_before": 270,
+      "split_vehicles_after_estimate": 1
+    }
+  },
+  "time_window": {
+    "start_hour": 7.75,
+    "end_hour": 8.5,
+    "duration_minutes": 45,
+    "preload_hours": 1.0
+  },
+  "network_stats": {
+    "num_edges": 342,
+    "num_tls": 27,
+    "num_origins": 171,
+    "num_destinations": 193,
+    "num_edge_types": 5
+  },
+  "demand_stats": {
+    "num_agents": 3341,
+    "num_background_humans": 0,
+    "num_split_vehicles": 1,
+    "num_vehicles_with_multiple_agents": 0,
+    "num_from_outside": 3086,
+    "num_bus_segments": 46,
+    "filter_mode": "all"
+  },
+  "od_filter": {
+    "od_pairs_total": 811,
+    "od_pairs_kept": 811,
+    "od_pairs_background": 0,
+    "od_pairs_unreachable": 0,
+    "agents_before": 3341,
+    "agents_after": 3341,
+    "agents_background": 0,
+    "agents_unreachable": 0,
+    "min_paths": 1,
+    "path_count_distribution": {
+      "1": 8,
+      "12": 803
+    }
+  },
+  "sumo_validation": {
+    "teleports": 0,
+    "jam": 0,
+    "yield": 0,
+    "wrongLane": 0,
+    "inserted": 3387,
+    "duration": 193.38,
+    "speed": 8.07,
+    "routeLength": 1437.7,
+    "warnings": 2
+  },
+  "janux_od_filter": {
+    "tool": "check_janux_od.py --num-paths 4 --num-samples 10 --timeout 5; apply_bad_od_filter.py --dropped-action discard",
+    "od_pairs_bad": 36,
+    "od_pairs_nopath": 0,
+    "agents_before": 3341,
+    "agents_after": 3276
+  }
+}
