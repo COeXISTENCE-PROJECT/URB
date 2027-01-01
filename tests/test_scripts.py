@@ -1,3 +1,5 @@
+import json
+import numpy as np
 import os
 import pytest
 import shutil
@@ -21,6 +23,9 @@ excluded_scripts = [
     # Assignment scripts have their own flow - not classic URB scripts
     "asgn_simulations.py",
     "asgn_aggregate.py",
+
+    # Requires agent groups from iql_clusters.py - see test_iql_curriculum
+    "iql_clusters_curriculum.py",
 
     # Clustered-route helpers - not experiment scripts
     "clustered_routes.py",
@@ -88,3 +93,33 @@ def test_python_script_execution(script_path):
             print(f"[DEBUG] Successfully executed {script_path}")
     except subprocess.CalledProcessError as e:
         pytest.fail(f"[FAIL] Script {script_path} failed to execute: {e.stderr}")
+
+
+@pytest.mark.skipif(
+    bool(selected_scripts) and selected_scripts.isdisjoint({"iql_clusters.py", "iql_clusters_curriculum.py"}),
+    reason="IQL curriculum scripts not selected",
+)
+def test_iql_curriculum(tmp_path):
+    common_args = ["--alg-conf", "test_ps", "--env-conf", "test", "--task-conf", "test",
+                   "--net", "saint_arnoult", "--skip-metrics"]
+    groups_path = tmp_path / "baseline" / "agent_groups.json"
+    commands = [
+        ["iql_clusters.py", "--id", "baseline", "--classify-agents", "--probe-every", "2"],
+        ["iql_clusters_curriculum.py", "--id", "curriculum", "--groups-from", str(groups_path),
+         "--stability-window", "1", "--max-group1-eps", "4"],
+    ]
+    for command in commands:
+        result = subprocess.run(
+            ["python", *command, *common_args],
+            capture_output=True, text=True, cwd=SCRIPTS_DIR,
+            env={**os.environ, "RESULTS_BASE_DIR": str(tmp_path)},
+        )
+        assert result.returncode == 0, result.stderr
+
+    # Batch size 3: no weight update before episode 3, so the episode 2 checkpoint is skipped
+    with np.load(tmp_path / "baseline" / "q_probe.npz") as q_probe:
+        assert q_probe["episodes"].tolist() == [4, 6]
+
+    curriculum = json.loads((tmp_path / "curriculum" / "exp_config.json").read_text())["curriculum"]
+    assert curriculum["group_2_start_episode"] == 5
+    assert (tmp_path / "curriculum" / "q_probe.npz").exists()

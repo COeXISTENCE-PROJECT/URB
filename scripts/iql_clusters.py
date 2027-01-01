@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from collections     import deque
+from copy            import deepcopy
 from routerl         import TrafficEnvironment
 from tqdm            import tqdm
 
@@ -138,65 +139,75 @@ class Network(nn.Module):
     
     
 class QProbe:
-    def __init__(self, ids):
-        self.ids = sorted(int(i) for i in ids)
-        self.observations = {}
-        self.masks = {}
-        self.episodes = []
-        self.preferences = []
-        self.values = []
+    """Evaluates fixed reference observations on snapshots of the shared Q-network."""
+    def __init__(self):
+        self.references = {}
+        self.snapshots = {}
 
-    @classmethod
-    def from_baseline(cls, path):
+    def load_references(self, path):
         with np.load(path) as data:
-            probe = cls(data["ids"])
-            probe.observations = dict(zip(probe.ids, data["observations"]))
-            probe.masks = dict(zip(probe.ids, data["masks"]))
-        return probe
+            for agent_id, observation, mask in zip(data["ids"], data["observations"], data["masks"]):
+                self.references[int(agent_id)] = (observation, mask)
 
     def capture(self, agent_id, observation):
-        i = int(agent_id)
-        if i not in self.observations:
-            self.observations[i] = np.asarray(observation["observation"], dtype=np.float32)
-            self.masks[i] = np.asarray(observation["action_mask"], dtype=bool)
+        self.references[int(agent_id)] = (
+            np.array(observation["observation"], dtype=np.float32),
+            np.array(observation["action_mask"], dtype=bool)
+        )
+
+    def checkpoint(self, episode, model):
+        if model.optimizer.state: # Shared optimizer, empty until the first weight update
+            self.snapshots[episode] = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in model.q_network.state_dict().items()
+            }
 
     @torch.no_grad()
-    def checkpoint(self, episode, agent_lookup):
-        active = np.array([str(i) in agent_lookup for i in self.ids])
-        active_ids = np.array(self.ids)[active]
-        model = agent_lookup[str(active_ids[0])].model
-        obs = torch.as_tensor(np.stack([self.observations[i] for i in active_ids]), device=model.device)
-        q = model.q_network(obs).cpu().numpy()
-        masks = np.stack([self.masks[i] for i in active_ids])
-        preferences = np.full(len(self.ids), -1, dtype=np.int16)
-        preferences[active] = np.where(masks, q, -np.inf).argmax(axis=1)
-        values = np.full((len(self.ids), q.shape[1]), np.nan, dtype=np.float32)
-        values[active] = np.where(masks, q, np.nan)
-        self.episodes.append(episode)
-        self.preferences.append(preferences)
-        self.values.append(values)
+    def evaluate(self, q_network):
+        network = deepcopy(q_network) # Keep the trained network untouched
+        ids = sorted(self.references)
+        observations = np.stack([self.references[i][0] for i in ids])
+        masks = np.stack([self.references[i][1] for i in ids])
+        obs_tensor = torch.as_tensor(observations, device=next(network.parameters()).device)
 
-    def save(self, folder):
-        np.savez_compressed(os.path.join(folder, "q_probe.npz"), ids=self.ids,
-                            observations=np.stack([self.observations[i] for i in self.ids]),
-                            masks=np.stack([self.masks[i] for i in self.ids]),
-                            episodes=self.episodes, preferences=self.preferences, q_values=self.values)
+        q_values = []
+        for weights in self.snapshots.values():
+            network.load_state_dict(weights)
+            q_values.append(network(obs_tensor).cpu().numpy())
+        q_values = np.where(masks, q_values, np.nan)
 
-    def groups(self, until):
-        ids = np.array(self.ids)
-        available = np.stack([self.masks[i] for i in self.ids]).sum(axis=1)
-        selected = np.array(self.preferences)[np.array(self.episodes) <= until]
-        changes = (selected[1:] != selected[:-1]).sum(axis=0)
-        stable = (available >= 2) & (changes == 0)
-        forced = available == 1
-        return {
-            "group_1": ids[stable].tolist(),
-            "group_2": ids[~stable].tolist(),
-            "forced": ids[forced].tolist(),
-            "changing": ids[~stable & ~forced].tolist(),
-            "details": [{"id": int(i), "available_routes": int(a), "q_preference_changes": int(c)}
-                        for i, a, c in zip(ids, available, changes)],
+        results = {
+            "ids": ids,
+            "observations": observations,
+            "masks": masks,
+            "episodes": list(self.snapshots),
+            "preferences": np.nanargmax(q_values, axis=2),
+            "q_values": q_values
         }
+        self.snapshots.clear()
+        return results
+
+
+def classify_agents(probe_results):
+    if len(probe_results["episodes"]) < 2:
+        raise ValueError("Agent classification requires at least two trained checkpoints")
+
+    ids = np.array(probe_results["ids"])
+    available = probe_results["masks"].sum(axis=1)
+    changes = np.count_nonzero(np.diff(probe_results["preferences"], axis=0), axis=0)
+    forced = available == 1
+    stable = ~forced & (changes == 0)
+
+    return {
+        "group_1": ids[stable].tolist(),
+        "group_2": ids[~stable].tolist(),
+        "forced": ids[forced].tolist(),
+        "changing": ids[~stable & ~forced].tolist(),
+        "details": [
+            {"id": int(i), "available_routes": int(a), "q_preference_changes": int(c)}
+            for i, a, c in zip(ids, available, changes)
+        ]
+    }
 
 
 # Main script to run the IQL experiment
@@ -219,7 +230,6 @@ if __name__ == "__main__":
     parser.add_argument("--shuffle", action="store_true", default=False)
     parser.add_argument('--skip-metrics', action='store_true', default=False)
     parser.add_argument('--classify-agents', action='store_true')
-    parser.add_argument('--classify-until', type=int, default=4000)
     parser.add_argument('--probe-every', type=int, default=50)
     add_model_snapshot_argument(parser)
     args = parser.parse_args()
@@ -277,8 +287,6 @@ if __name__ == "__main__":
 
     # All AVs share one network and optimizer
     parameter_sharing = params.get("parameter_sharing", False)
-    if args.classify_agents and not parameter_sharing:
-        raise ValueError("Agent classification requires parameter sharing")
 
     # JanuX fallback for non-clustered configs
     use_clustered_routes = params.get("use_clustered_routes", False)
@@ -355,6 +363,9 @@ if __name__ == "__main__":
             use_clustered_routes = False
             print(f"[CLUSTERED ROUTES] Warning: {e}")
             print("[CLUSTERED ROUTES] Falling back to JanuX generation\n")
+
+    if args.classify_agents and (not parameter_sharing or action_masks is None):
+        raise ValueError("Agent classification requires parameter sharing and action masks")
 
     # Dump exp config to records
     dump_config["network"] = network
@@ -435,7 +446,6 @@ if __name__ == "__main__":
 
     # Mutation
     env.mutation(disable_human_learning = not should_humans_adapt, mutation_start_percentile = -1)
-    probe = QProbe([agent.id for agent in env.machine_agents]) if args.classify_agents else None
     print_agent_counts(env)
     
     obs_size = env.observation_space(env.possible_agents[0]).shape[0]
@@ -462,6 +472,8 @@ if __name__ == "__main__":
         agent.model = model
         agent_lookup[str(agent.id)] = agent
 
+    probe = QProbe() if args.classify_agents else None
+
     ### Learning phase ###
     pbar.set_description("AV learning")
     os.makedirs(plots_folder, exist_ok=True)
@@ -476,15 +488,15 @@ if __name__ == "__main__":
                     agent_lookup[agent_id].model.learn()
                 action = None
             else:
-                if probe is not None:
+                if probe is not None and episode == training_eps - 1:
                     probe.capture(agent_id, observation)
                 action = agent_lookup[agent_id].model.act(observation)
                 
             env.step(action)
 
         completed_episode = episode + 1
-        if probe is not None and (completed_episode % args.probe_every == 0 or completed_episode in (args.classify_until, training_eps)):
-            probe.checkpoint(completed_episode, agent_lookup)
+        if probe is not None and should_save_model_snapshot(completed_episode, training_eps, args.probe_every):
+            probe.checkpoint(completed_episode, shared_model)
         if should_save_model_snapshot(completed_episode, training_eps, save_model_every):
             torch.save(
                 {
@@ -506,14 +518,14 @@ if __name__ == "__main__":
     
     
     if probe is not None:
-        probe.save(records_folder)
-        groups = probe.groups(args.classify_until)
-        groups["classify_until"] = args.classify_until
+        probe_results = probe.evaluate(shared_model.q_network)
+        np.savez_compressed(os.path.join(records_folder, "q_probe.npz"), **probe_results)
+        groups = classify_agents(probe_results)
+        groups["reference_episode"] = training_eps
         groups["probe_every"] = args.probe_every
         with open(os.path.join(records_folder, "agent_groups.json"), 'w', encoding='utf-8') as f:
             json.dump(groups, f, indent=4)
-        print(f"Stable: {len(groups['group_1'])}")
-        print(f"Remaining: {len(groups['group_2'])}")
+        print(f"Stable: {len(groups['group_1'])}, changing: {len(groups['changing'])}, forced: {len(groups['forced'])}")
 
     ### Testing phase ###
     for agent in env.machine_agents:

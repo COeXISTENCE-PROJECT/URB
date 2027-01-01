@@ -13,15 +13,5 @@
     "update_every": 1,
 
     "parameter_sharing": true,
-    "observations": "trip_info_eta_mask_norm",
-    "curriculum_schedule": [
-        {
-            "episode": 0,
-            "groups": ["group_1"]
-        },
-        {
-            "episode": 500,
-            "groups": ["group_2"]
-        }
-    ]
+    "observations": "trip_info_eta_mask_norm"
 }
