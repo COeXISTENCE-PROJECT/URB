@@ -1,5 +1,5 @@
 {
-    "training_eps" : 4000,
+    "training_eps" : 10000,
 
     "eps_init" : 1.0,
     "eps_decay" : 0.9992,

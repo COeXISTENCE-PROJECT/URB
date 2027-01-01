@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 from collections     import deque
+from copy            import deepcopy
 from routerl         import TrafficEnvironment
 from tqdm            import tqdm
 
@@ -137,6 +138,78 @@ class Network(nn.Module):
         return x
     
     
+class QProbe:
+    """Evaluates fixed reference observations on snapshots of the shared Q-network."""
+    def __init__(self):
+        self.references = {}
+        self.snapshots = {}
+
+    def load_references(self, path):
+        with np.load(path) as data:
+            for agent_id, observation, mask in zip(data["ids"], data["observations"], data["masks"]):
+                self.references[int(agent_id)] = (observation, mask)
+
+    def capture(self, agent_id, observation):
+        self.references[int(agent_id)] = (
+            np.array(observation["observation"], dtype=np.float32),
+            np.array(observation["action_mask"], dtype=bool)
+        )
+
+    def checkpoint(self, episode, model):
+        if model.optimizer.state: # Shared optimizer, empty until the first weight update
+            self.snapshots[episode] = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in model.q_network.state_dict().items()
+            }
+
+    @torch.no_grad()
+    def evaluate(self, q_network):
+        network = deepcopy(q_network) # Keep the trained network untouched
+        ids = sorted(self.references)
+        observations = np.stack([self.references[i][0] for i in ids])
+        masks = np.stack([self.references[i][1] for i in ids])
+        obs_tensor = torch.as_tensor(observations, device=next(network.parameters()).device)
+
+        q_values = []
+        for weights in self.snapshots.values():
+            network.load_state_dict(weights)
+            q_values.append(network(obs_tensor).cpu().numpy())
+        q_values = np.where(masks, q_values, np.nan)
+
+        results = {
+            "ids": ids,
+            "observations": observations,
+            "masks": masks,
+            "episodes": list(self.snapshots),
+            "preferences": np.nanargmax(q_values, axis=2),
+            "q_values": q_values
+        }
+        self.snapshots.clear()
+        return results
+
+
+def classify_agents(probe_results):
+    if len(probe_results["episodes"]) < 2:
+        raise ValueError("Agent classification requires at least two trained checkpoints")
+
+    ids = np.array(probe_results["ids"])
+    available = probe_results["masks"].sum(axis=1)
+    changes = np.count_nonzero(np.diff(probe_results["preferences"], axis=0), axis=0)
+    forced = available == 1
+    stable = ~forced & (changes == 0)
+
+    return {
+        "group_1": ids[stable].tolist(),
+        "group_2": ids[~stable].tolist(),
+        "forced": ids[forced].tolist(),
+        "changing": ids[~stable & ~forced].tolist(),
+        "details": [
+            {"id": int(i), "available_routes": int(a), "q_preference_changes": int(c)}
+            for i, a, c in zip(ids, available, changes)
+        ]
+    }
+
+
 # Main script to run the IQL experiment
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -156,6 +229,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--shuffle", action="store_true", default=False)
     parser.add_argument('--skip-metrics', action='store_true', default=False)
+    parser.add_argument('--classify-agents', action='store_true')
+    parser.add_argument('--probe-every', type=int, default=50)
     add_model_snapshot_argument(parser)
     args = parser.parse_args()
     ALGORITHM = "iql"
@@ -289,6 +364,9 @@ if __name__ == "__main__":
             print(f"[CLUSTERED ROUTES] Warning: {e}")
             print("[CLUSTERED ROUTES] Falling back to JanuX generation\n")
 
+    if args.classify_agents and (not parameter_sharing or action_masks is None):
+        raise ValueError("Agent classification requires parameter sharing and action masks")
+
     # Dump exp config to records
     dump_config["network"] = network
     dump_config["env_seed"] = env_seed
@@ -394,6 +472,8 @@ if __name__ == "__main__":
         agent.model = model
         agent_lookup[str(agent.id)] = agent
 
+    probe = QProbe() if args.classify_agents else None
+
     ### Learning phase ###
     pbar.set_description("AV learning")
     os.makedirs(plots_folder, exist_ok=True)
@@ -408,11 +488,15 @@ if __name__ == "__main__":
                     agent_lookup[agent_id].model.learn()
                 action = None
             else:
+                if probe is not None and episode == training_eps - 1:
+                    probe.capture(agent_id, observation)
                 action = agent_lookup[agent_id].model.act(observation)
                 
             env.step(action)
 
         completed_episode = episode + 1
+        if probe is not None and should_save_model_snapshot(completed_episode, training_eps, args.probe_every):
+            probe.checkpoint(completed_episode, shared_model)
         if should_save_model_snapshot(completed_episode, training_eps, save_model_every):
             torch.save(
                 {
@@ -433,6 +517,16 @@ if __name__ == "__main__":
         pbar.update()
     
     
+    if probe is not None:
+        probe_results = probe.evaluate(shared_model.q_network)
+        np.savez_compressed(os.path.join(records_folder, "q_probe.npz"), **probe_results)
+        groups = classify_agents(probe_results)
+        groups["reference_episode"] = training_eps
+        groups["probe_every"] = args.probe_every
+        with open(os.path.join(records_folder, "agent_groups.json"), 'w', encoding='utf-8') as f:
+            json.dump(groups, f, indent=4)
+        print(f"Stable: {len(groups['group_1'])}, changing: {len(groups['changing'])}, forced: {len(groups['forced'])}")
+
     ### Testing phase ###
     for agent in env.machine_agents:
         agent.model.epsilon = 0.0
@@ -459,4 +553,4 @@ if __name__ == "__main__":
     
     clear_SUMO_files(os.path.join(records_folder, "SUMO_output"), os.path.join(records_folder, "episodes"), remove_additional_files=True)
     if not args.skip_metrics:
-        run_metrics_analysis(exp_id, results_folder="../results")
+        run_metrics_analysis(exp_id, results_folder=base_results_dir)
