@@ -1,0 +1,13 @@
+{
+  "training_eps": 10,
+  "eps_init": 0.5,
+  "eps_decay": 0.8,
+  "eps_min": 0.05,
+  "lr": 0.2,
+  "bin_width": 100.0,
+  "route_update": "adapt",
+  "after_days": [2, 6],
+  "smoothing": 10,
+  "use_libsumo": false,
+  "path_gen_weight": "time"
+}
