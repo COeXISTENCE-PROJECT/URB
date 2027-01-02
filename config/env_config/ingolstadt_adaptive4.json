@@ -1,0 +1,19 @@
+{
+  "desc": "Ingolstadt with four concurrent CAV options, two allowed exchanges and CAV link exit data",
+  "smooth_by": 10,
+  "plot_choices": "basic",
+  "save_every": 5,
+  "plot_every": 300,
+  "observations": "trip_info_eta",
+  "use_clustered_routes": false,
+  "number_of_paths": 4,
+  "path_gen_beta": -5,
+  "num_samples": 10,
+  "path_gen_workers": 1,
+  "path_gen_weight": "time",
+  "allowed_cav_rounds": 2,
+  "allow_cav_link_exits": true,
+  "hdv_menu": "fixed",
+  "eval_seed_offset": 0,
+  "use_libsumo": true
+}
